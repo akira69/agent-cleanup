@@ -26,8 +26,8 @@
 <text x="24" y="375" xml:space="preserve"><tspan fill="#d29922" font-weight="bold">NEEDS-DECISION</tspan><tspan fill="#c9d1d9">: holds something unique; delete only on an explicit pick  </tspan><tspan fill="#7d8590">[4 item(s), 6.2 GB]</tspan></text>
 <text x="24" y="396" xml:space="preserve"><tspan fill="#7d8590">   10  </tspan><tspan fill="#e6edf3">  4.8 GB</tspan><tspan fill="#c9d1d9">  </tspan><tspan fill="#bc8cff">worktree      </tspan><tspan fill="#c9d1d9">  </tspan><tspan fill="#79c0ff">~/code/demo-backend</tspan></text>
 <text x="24" y="417" xml:space="preserve"><tspan fill="#7d8590">                                 add-demo · 5 uncommitted path(s), no PR</tspan></text>
-<text x="24" y="438" xml:space="preserve"><tspan fill="#7d8590">   11  </tspan><tspan fill="#e6edf3">319.6 MB</tspan><tspan fill="#c9d1d9">  </tspan><tspan fill="#bc8cff">agent-data    </tspan><tspan fill="#c9d1d9">  </tspan><tspan fill="#79c0ff">~/.codex/sessions</tspan></text>
-<text x="24" y="459" xml:space="preserve"><tspan fill="#7d8590">                                 Codex session rollouts older than 30d; retention: none built in</tspan></text>
+<text x="24" y="438" xml:space="preserve"><tspan fill="#7d8590">   11  </tspan><tspan fill="#e6edf3">319.6 MB</tspan><tspan fill="#c9d1d9">  </tspan><tspan fill="#bc8cff">agent-data    </tspan><tspan fill="#c9d1d9">  </tspan><tspan fill="#79c0ff">~/.codex/log</tspan></text>
+<text x="24" y="459" xml:space="preserve"><tspan fill="#7d8590">                                 Codex logs older than 30d; retention: none built in</tspan></text>
 <text x="24" y="480" xml:space="preserve"><tspan fill="#7d8590">   12  </tspan><tspan fill="#e6edf3">       -</tspan><tspan fill="#c9d1d9">  </tspan><tspan fill="#bc8cff">branch        </tspan><tspan fill="#c9d1d9">  </tspan><tspan fill="#79c0ff">~/code/api</tspan></text>
 <text x="24" y="501" xml:space="preserve"><tspan fill="#7d8590">                                 feat/provider · stale 75d, no PR, 2 unpushed commit(s)</tspan></text>
 <text x="24" y="522" xml:space="preserve"><tspan fill="#7d8590">  ...</tspan></text>
