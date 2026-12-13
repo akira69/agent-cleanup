@@ -77,7 +77,12 @@ class ArchiveTest(unittest.TestCase):
             marker.unlink()
         self.age()
         self.assertIn(self.old, archive.candidates(self.root, 7, 1))
-        (self.new / "dep").symlink_to(self.old / "log.txt")
+        try:
+            (self.new / "dep").symlink_to(self.old / "log.txt")
+        except OSError as error:
+            if getattr(error, "winerror", None) != 1314:
+                raise
+            self.skipTest("Windows symlink privilege unavailable")
         self.assertNotIn(self.old, archive.inspect_runs(self.root))
 
     def test_verified_round_trip(self):

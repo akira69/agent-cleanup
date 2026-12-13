@@ -11,6 +11,8 @@ metadata:
 
 Python 3.9+ and git on macOS, Linux or WSL. gh (GitHub CLI) is optional and lets squash-merged branches be recognised by PR state.
 
+Native Windows (experimental) uses CPython 3.13 and Git for Windows. Use `python`, semicolon-separated protection paths and a private mapped SMB or UNC folder. Confirm share identity and inherited permissions. Windows probes exclusive file and directory access at apply and move time instead of using lsof. Close editors and stop writers first. Keep files that require Windows metadata, ACLs or alternate streams. Do not use the Unix shared installer on Windows.
+
 Free disk space and prune branches with one scan, one confirmation, and one apply. Every deletion goes through `scripts/agent_cleanup.py` in this skill's directory. Right before acting, it re-checks each git item, artifact folder, archive and the trash, and skips anything that changed since the scan.
 
 ## Shared Codex and Copilot use

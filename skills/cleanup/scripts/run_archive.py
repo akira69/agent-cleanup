@@ -9,6 +9,64 @@ import subprocess
 import tarfile
 import tempfile
 import time
+import uuid
+
+
+def reparse(path):
+    try:
+        return bool(path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    except OSError:
+        return True
+
+
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    class Stream(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_longlong), ("name", ctypes.c_wchar * 296)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    first = kernel.FindFirstStreamW
+    first.restype = wintypes.HANDLE
+
+
+def plain_streams(path):
+    """Tar cannot represent named NTFS streams. Refuse unknown results too."""
+    data = Stream()
+    handle = first(str(path), 0, ctypes.byref(data), 0)
+    if handle == wintypes.HANDLE(-1).value:
+        return ctypes.get_last_error() == 38 and path.is_dir()  # ERROR_HANDLE_EOF
+    try:
+        return (data.name == "::$DATA"
+                and not kernel.FindNextStreamW(wintypes.HANDLE(handle), ctypes.byref(data))
+                and ctypes.get_last_error() == 38)
+    finally:
+        kernel.FindClose(wintypes.HANDLE(handle))
+
+
+def windows_idle(path, *, archiving=False):
+    """Probe each file and directory, including working directories. Fail closed."""
+    import _winapi
+
+    # BACKUP_SEMANTICS opens directories, OPEN_REPARSE_POINT avoids following links.
+    flags = 0x02000000 | 0x00200000
+    stack = [path]
+    try:
+        if any(reparse(parent) for parent in path.absolute().parents):
+            return False
+        while stack:
+            current = stack.pop()
+            if reparse(current) or (archiving and not plain_streams(current)):
+                return False
+            handle = _winapi.CreateFile(str(current), _winapi.GENERIC_READ, 0, 0,
+                                        _winapi.OPEN_EXISTING, flags, 0)
+            _winapi.CloseHandle(handle)
+            if current.is_dir():
+                stack.extend(current.iterdir())
+    except OSError:
+        return False
+    return True
 
 
 def digest(path):
@@ -31,7 +89,7 @@ def inspect_runs(root):
             if name:
                 pinned.add(root / os.fsdecode(name).split("/")[0])
     for run in sorted(root.iterdir()):
-        if run.is_symlink():
+        if run.is_symlink() or (os.name == "nt" and reparse(run)):
             pinned.add(run.resolve())
             continue
         if not run.is_dir() or run.is_mount():
@@ -46,7 +104,7 @@ def inspect_runs(root):
                 continue
             if path.name in {".keep", ".active"} or path.suffix.lower() in {".app", ".photoslibrary"}:
                 pinned.add(run)
-            if path.is_symlink():
+            if path.is_symlink() or (os.name == "nt" and reparse(path)):
                 pinned.add(run)
                 pinned.add(path.resolve())
                 continue
@@ -76,12 +134,23 @@ def candidates(root, days, keep):
 
 def idle(run):
     # An inaccessible process table must never be interpreted as an idle run.
+    if os.name == "nt":
+        return windows_idle(run, archiving=True)
     result = subprocess.run(["lsof", "-nP", "-Fn", "+D", str(run)],
                             capture_output=True, timeout=120)
     return result.returncode == 1 and not result.stdout and not result.stderr
 
 
 def volume(destination):
+    if os.name == "nt":
+        # resolve() expands a mapped drive to its UNC share. Pin the share and folder.
+        resolved = destination.resolve(strict=True)
+        mount = Path(resolved.anchor)
+        info = resolved.stat()
+        if (not resolved.drive.startswith("\\\\") or mount == resolved or not resolved.is_dir()
+                or not info.st_ino or mount.stat().st_dev != info.st_dev):
+            raise ValueError("Choose a dedicated folder on a mapped drive or UNC share")
+        return mount, info.st_dev, info.st_ino
     mount = next((p for p in (destination, *destination.parents) if p.is_mount()), None)
     if mount is None or mount == Path("/") or mount.stat().st_dev != destination.stat().st_dev:
         raise ValueError("Archive destination must be on a mounted volume")
@@ -94,11 +163,16 @@ def store(run, entries, destination, identity):
         package = Path(tmp) / "run.tar.gz"
         with tarfile.open(package, "w:gz", compresslevel=3) as archive:
             for path in sorted(entries):
-                archive.add(path, arcname=str(path.relative_to(run.parent)), recursive=False)
+                archive.add(path, arcname=path.relative_to(run.parent).as_posix(), recursive=False)
         expected = digest(package)
         if volume(destination) != identity:
             raise ValueError("Archive volume changed")
-        folder = Path(tempfile.mkdtemp(prefix=time.strftime("%Y-%m-%d-"), dir=destination))
+        if os.name == "nt":
+            # Inherit the dedicated share's ACL. Some SMB servers reject a custom 0700 ACL.
+            folder = destination / (time.strftime("%Y-%m-%d-") + uuid.uuid4().hex)
+            folder.mkdir()
+        else:
+            folder = Path(tempfile.mkdtemp(prefix=time.strftime("%Y-%m-%d-"), dir=destination))
         remote = folder / package.name
         with remote.open("xb") as out, package.open("rb") as source:
             shutil.copyfileobj(source, out, 4 * 1024 * 1024)
@@ -130,7 +204,8 @@ def remove_verified(entries):
 def command(opts):
     try:
         root = opts.runs.resolve(strict=True)
-        if opts.days < 7 or opts.keep < 2 or opts.runs.is_symlink() or root.is_mount():
+        if (opts.days < 7 or opts.keep < 2 or opts.runs.is_symlink() or root.is_mount()
+                or (os.name == "nt" and reparse(opts.runs))):
             raise ValueError("Use a real run directory and retain at least seven days and two eligible runs")
         plan = candidates(root, opts.days, opts.keep)
         if not opts.move:

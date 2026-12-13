@@ -35,7 +35,11 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
+
+if os.name == "nt":
+    from run_archive import reparse, windows_idle
 
 VERSION = "1.1.0"
 HOME = Path.home()
@@ -134,7 +138,8 @@ def expand(p: str) -> Path:
 
 def run(args, cwd=None, timeout=120):
     try:
-        return subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+        return subprocess.run(args, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout, check=False,
                               stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -151,6 +156,16 @@ def git_ok(repo, *args) -> bool:
     return bool(p) and p.returncode == 0
 
 
+def walk_tree(path, **kwargs):
+    """os.walk follows Windows junctions even with followlinks disabled."""
+    if os.name == "nt" and os.path.lexists(path) and reparse(Path(path)):
+        return
+    for root, dirs, files in os.walk(path, **kwargs):
+        if os.name == "nt":
+            dirs[:] = [d for d in dirs if not reparse(Path(root, d))]
+        yield root, dirs, files
+
+
 def du(path) -> int:
     """Bytes on disk under path (0 when missing)."""
     path = Path(path)
@@ -158,14 +173,14 @@ def du(path) -> int:
         return 0
     if path.is_symlink() or path.is_file():
         return path.lstat().st_size
-    p = run(["du", "-sk", str(path)], timeout=900)
+    p = None if os.name == "nt" else run(["du", "-sk", str(path)], timeout=900)
     if p and p.stdout.split():
         try:
             return int(p.stdout.split()[0]) * 1024
         except ValueError:
             pass
     total = 0
-    for root, _dirs, files in os.walk(path):
+    for root, _dirs, files in walk_tree(path):
         for f in files:
             try:
                 total += os.lstat(os.path.join(root, f)).st_size
@@ -208,7 +223,7 @@ def tree_stamp(path: Path, skip=frozenset(), limit=TREE_LIMIT):
     if path.is_symlink() or not path.is_dir():
         return newest, 1, True
     count = 0
-    for root, dirs, files in os.walk(path):
+    for root, dirs, files in walk_tree(path):
         dirs[:] = [d for d in dirs if d != ".git" and d not in skip]
         for n in dirs + files:
             try:
@@ -225,8 +240,8 @@ def work_stamp(path: Path, limit=TREE_LIMIT):
     """(newest file mtime, complete) over a checkout, ignoring disposable output and folder mtimes,
     so an install, build or husky refresh doesn't count as someone working in it."""
     newest, count = 0.0, 0
-    for root, dirs, files in os.walk(path):
-        rel = os.path.relpath(root, path)
+    for root, dirs, files in walk_tree(path):
+        rel = Path(os.path.relpath(root, path)).as_posix()
         rel = "" if rel == "." else rel + "/"
         dirs[:] = [d for d in dirs if d != ".git" and not disposable(rel + d)]
         for n in files:
@@ -244,6 +259,8 @@ def work_stamp(path: Path, limit=TREE_LIMIT):
 
 def process_cwds():
     """Working directories of every process we can see, or None if they can't be listed."""
+    if os.name == "nt":
+        return []  # Windows probes individual targets at apply time.
     cwds = set()
     if Path("/proc").is_dir():
         for d in os.listdir("/proc"):
@@ -273,6 +290,8 @@ def drive_unmounted(path: str) -> bool:
 
     Mounted means some existing ancestor below the media root is a mount point.
     """
+    if os.name == "nt":
+        return True  # Missing checkouts may be disconnected or inaccessible.
     prefix = next((m for m in REMOVABLE_MEDIA if path.startswith(m)), None)
     if not prefix:
         return False
@@ -351,7 +370,7 @@ def worktrees(repo):
     wts, cur = [], None
     for line in out.splitlines() + [""]:
         if line.startswith("worktree "):
-            cur = {"path": line[9:], "head": "", "branch": "", "locked": False, "bare": False}
+            cur = {"path": str(Path(line[9:])), "head": "", "branch": "", "locked": False, "bare": False}
         elif cur is None:
             continue
         elif line.startswith("HEAD "):
@@ -576,7 +595,8 @@ def main_repo_of(path: Path):
 
 def owned_checkout(path, repo):
     return (not path.is_symlink() and (path / ".git").exists()
-            and git(path, "rev-parse", "--show-toplevel") == str(path)
+            and not (os.name == "nt" and reparse(path))
+            and (top := git(path, "rev-parse", "--show-toplevel")) and Path(top) == path
             and main_repo_of(path) == repo)
 
 
@@ -610,7 +630,7 @@ def is_orphan(d: Path) -> bool:
 def walk(root: Path, depth: int):
     """Yield (dirpath, dirnames, filenames) to `depth`, skipping WALK_SKIP and dot dirs."""
     root_depth = len(root.parts)
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in walk_tree(root):
         d = Path(dirpath)
         keep = []
         for n in dirnames:
@@ -699,7 +719,7 @@ def artifact_dirs(project: Path, is_git: bool):
     """Regenerable and build-output dirs inside a project."""
     found = []
     root_depth = len(project.parts)
-    for dirpath, dirnames, _ in os.walk(project):
+    for dirpath, dirnames, _ in walk_tree(project):
         d = Path(dirpath)
         keep = []
         for n in dirnames:
@@ -768,6 +788,11 @@ def artifact_items(project: Path, is_git: bool, opts, cwds):
 def cache_items():
     out = []
     for name, locate, fallback, cmd, note in CACHES:
+        if os.name == "nt" and name in {"npm", "pnpm", "yarn"}:
+            executable = shutil.which(name + ".cmd")
+            if not executable:
+                continue
+            locate, cmd = [executable, *locate[1:]], [executable, *cmd[1:]]
         path = None
         if locate and shutil.which(locate[0]):
             p = run(locate, cwd=str(HOME), timeout=30)
@@ -810,7 +835,7 @@ def prunable(path: Path, rule, keep_days: int):
         return
     include = [g for g in rule if not g.startswith("!")]
     exclude = [g[1:] for g in rule if g.startswith("!")]
-    for root, _dirs, files in os.walk(path):
+    for root, _dirs, files in walk_tree(path):
         for f in files:
             fp = os.path.join(root, f)
             rel = os.path.relpath(fp, path)
@@ -836,6 +861,8 @@ def session_storage():
         yield "Copilot CLI", copilot / name, None
     base = HOME / "Library/Application Support" if sys.platform == "darwin" else Path(
         os.getenv("XDG_CONFIG_HOME") or HOME / ".config")
+    if os.name == "nt":
+        base = Path(os.getenv("APPDATA") or HOME / "AppData/Roaming")
     users = [base / edition / "User" for edition in ("Code", "Code - Insiders")]
     if os.getenv("AGENT_CLEANUP_VSCODE_USER"):
         users.append(expand(os.environ["AGENT_CLEANUP_VSCODE_USER"]))
@@ -860,7 +887,7 @@ def protected_paths(opts):
                 continue
             uri = urlsplit(json.loads(metadata.read_text()).get("folder", ""))
             if uri.scheme == "file" and not uri.netloc and uri.path.startswith("/"):
-                paths.add(Path(unquote(uri.path)).resolve())
+                paths.add(Path(url2pathname(uri.path)).resolve())
         except (OSError, ValueError, AttributeError, TypeError):
             continue  # No reliable mapping for remote, multi-root or stale workspace records.
     return paths
@@ -888,7 +915,7 @@ def protected(path, pins):
         raise error
 
     try:
-        for root, dirs, files in os.walk(path, onerror=failed) if path.is_dir() else ():
+        for root, dirs, files in walk_tree(path, onerror=failed) if path.is_dir() else ():
             if MARKERS.intersection(dirs) or MARKERS.intersection(files):
                 return True
             if Path(root) != path and (".git" in dirs or ".git" in files):
@@ -967,7 +994,10 @@ def trash_items(opts):
 def scan(opts):
     pins = protected_paths(opts)
     cwds = process_cwds()
-    if cwds is None:
+    if os.name == "nt":
+        print("Windows checks for busy files and directories at apply time. Close editors first.",
+              file=sys.stderr)
+    elif cwds is None:
         print("warning: could not list running processes; every worktree is treated as in use",
               file=sys.stderr)
     agent_roots = [expand(p) for p in AGENT_WORKTREE_ROOTS + opts.agent_root
@@ -1107,6 +1137,8 @@ def cmd_scan(opts):
     plan = {"version": VERSION, "created": dt.datetime.now().isoformat(timespec="seconds"),
             "created_ts": NOW, "options": {k: v for k, v in vars(opts).items() if k != "func"},
             "items": items}
+    if os.name == "nt":
+        plan["platform"] = sys.platform
     PLAN_FILE.write_text(json.dumps(plan, indent=1))
     if opts.json:
         print(json.dumps(plan, indent=1))
@@ -1137,6 +1169,7 @@ def recheck(planned, opts):
     pins = protected_paths(opts)
     cwds = process_cwds()
     fresh = {}
+    windows_caches = cache_items() if os.name == "nt" and any(i["kind"] == "cache" for i in planned) else []
     repos = {i["repo"] for i in planned if i["kind"] in ("worktree", "branch", "remote-branch")}
     for r in repos:
         if os.path.isdir(r):
@@ -1161,6 +1194,10 @@ def recheck(planned, opts):
                 fresh[cur["key"]] = cur
         elif k == "trash" and p and p.is_dir():
             fresh[i["key"]] = dict(i, fingerprint=trash_fingerprint(p))
+        elif k == "cache" and os.name == "nt":
+            for current in windows_caches:
+                if current["key"] == i["key"] and current["command"] == i.get("command"):
+                    fresh[current["key"]] = current
         elif k in ("cache", "agent-data") and (p is None or p.exists()):
             if k == "agent-data" and not any(p == expand(d) and i.get("rule") == rule
                                              for _, d, _, _, rule in AGENT_DATA):
@@ -1251,7 +1288,7 @@ def execute(i, opts):
         for target, _ in list(prunable(Path(path), i["rule"], i["keep_days"])):
             safe_rmtree(Path(target))
             n += 1
-        for root, dirs, files in os.walk(path, topdown=False):
+        for root, dirs, files in os.walk(path, topdown=False) if os.name != "nt" else ():
             if root != path and not dirs and not files:
                 try:
                     os.rmdir(root)
@@ -1288,6 +1325,8 @@ def execute_measured(entry, opts):
         return execute(entry, opts), entry["size"]
     targets = entry.get("paths", [entry["path"]])
     before = {path: du(path) for path in targets}
+    if os.name == "nt" and not all(windows_idle(Path(path)) for path in targets):
+        raise RuntimeError("busy, inaccessible or linked Windows target")
     result = execute(entry, opts)
     return result, sum(max(size - du(path), 0) for path, size in before.items())
 
@@ -1297,6 +1336,9 @@ def cmd_apply(opts):
         print("No plan found. Run `scan` first.", file=sys.stderr)
         return 2
     plan = json.loads(PLAN_FILE.read_text())
+    if plan.get("platform", None if os.name == "nt" else sys.platform) != sys.platform:
+        print("Run scan again on this platform before applying.", file=sys.stderr)
+        return 2
     age_h = (time.time() - plan.get("created_ts", 0)) / 3600
     if age_h > PLAN_MAX_AGE_HOURS:
         print(f"The plan is {age_h:.0f}h old. Run `scan` again first.", file=sys.stderr)

@@ -13,7 +13,7 @@
   <a href="https://github.com/akira69/agent-cleanup/actions/workflows/test.yml"><img src="https://github.com/akira69/agent-cleanup/actions/workflows/test.yml/badge.svg" alt="Tests"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/python-3.9%2B-3776AB.svg?logo=python&logoColor=white" alt="Python 3.9+">
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20WSL-555.svg" alt="macOS, Linux and WSL">
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20WSL%20%7C%20Windows-555.svg" alt="macOS, Linux, WSL and Windows">
   <a href="https://agentskills.io"><img src="https://img.shields.io/badge/Agent%20Skills-compatible-2ea44f.svg" alt="Agent Skills compatible"></a>
 </p>
 
@@ -66,6 +66,23 @@ cp -r agent-cleanup/skills/cleanup ~/.claude/skills/     # or ~/.agents/skills/
 ```
 
 Requirements: Python 3.9+ and git, on macOS, Linux or WSL. The [GitHub CLI](https://cli.github.com) (`gh`) is optional. With it, branches that were squash-merged on GitHub show up as merged by their PR state. Without it, a content check still catches most of them.
+
+### Native Windows (experimental)
+
+Use CPython 3.13 and Git for Windows. From a trusted checkout in PowerShell, install into an unused skill directory and preview:
+
+```powershell
+$skill = "$HOME\.agents\skills\cleanup"
+if (Test-Path $skill) { throw "Review the existing installation first" }
+New-Item -ItemType Directory -Force "$HOME\.agents\skills" | Out-Null
+Copy-Item -Recurse .\skills\cleanup $skill
+$cli = "$skill\scripts\agent_cleanup.py"
+python $cli scan --root "$HOME\Code" --all
+```
+
+Review IDs before using `apply`. Windows probes files and directories for exclusive access at execution time. Close editors and stop builds first. A successful probe cannot detect unsaved buffers or prevent later writes. Missing worktrees, junctions and inaccessible targets are retained. Use semicolons between Windows protection paths. The Windows Recycle Bin is outside the scan.
+
+For `archive`, use a dedicated private folder on an existing mapped SMB drive or UNC share. Check its identity and inherited access permissions before using `--move`. Use only disposable generated files. Tar does not preserve Windows ACLs or alternate data streams. The optional Windows integration test uses `AGENT_CLEANUP_TEST_SHARE` to create and remove a unique fixture folder.
 
 ### Share one installation between Codex and VS Code
 
@@ -167,7 +184,7 @@ python3 "$S" archive --runs "$RUNS" --destination "$DEST"
 
 Preview lists candidates. By default, `--keep 2` protects the two newest eligible runs even if both are old. Of the remainder, only runs whose newest modification is older than `--days 7` qualify. Marker files count toward that age. Seven days and two eligible runs are enforced minimums. Increase either for stricter retention.
 
-Keep private paths and expected NAS identity in local configuration. Verify the actual mount source and any project identity marker before authorizing a move. The script checks mount and directory continuity but cannot authenticate a particular NAS. Confirm the intended share is mounted and the destination directory exists on a separate volume. Moving requires `lsof` and enough temporary space for one compressed run. **The following command processes every eligible run without another prompt.** It recomputes eligibility each time.
+Keep private paths and expected NAS identity in local configuration. Verify the actual mount source and any project identity marker before authorizing a move. The script checks mount and directory continuity but cannot authenticate a particular NAS. Confirm the intended share is mounted and the destination directory exists on a separate volume. Moving requires enough temporary space for one compressed run and, outside native Windows, `lsof`. **The following command processes every eligible run without another prompt.** It recomputes eligibility each time.
 
 ```sh
 python3 "$S" archive --runs "$RUNS" --destination "$DEST" --days 7 --keep 2 --move
@@ -277,7 +294,7 @@ No. Build artifacts are only offered in projects where no file was touched for `
 
 ### Can I use it without an AI agent?
 
-Yes. Keep `agent_cleanup.py` and `run_archive.py` together in the scripts directory. The CLI uses Python 3.9+ and Git. Archive moves also require `lsof`. See [Without an agent](#without-an-agent).
+Yes. Keep `agent_cleanup.py` and `run_archive.py` together in the scripts directory. The CLI uses Python 3.9+ and Git. Archive moves also require `lsof` outside native Windows. See [Without an agent](#without-an-agent).
 
 ### Does it delete branches on GitHub?
 
