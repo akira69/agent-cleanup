@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/luchasarie/agent-cleanup/actions/workflows/test.yml"><img src="https://github.com/luchasarie/agent-cleanup/actions/workflows/test.yml/badge.svg" alt="Tests"></a>
+  <a href="https://github.com/akira69/agent-cleanup/actions/workflows/test.yml"><img src="https://github.com/akira69/agent-cleanup/actions/workflows/test.yml/badge.svg" alt="Tests"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/python-3.9%2B-3776AB.svg?logo=python&logoColor=white" alt="Python 3.9+">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20WSL-555.svg" alt="macOS, Linux and WSL">
@@ -42,12 +42,24 @@ Agents like Claude Code, Codex, Cursor and Conductor run each task in its own gi
   </picture>
 </p>
 
+## Archive generated agent runs
+
+This fork of [agent-cleanup](https://github.com/luchasarie/agent-cleanup) adds verified transfers to a mounted NAS. Use one directory per effort and one subdirectory per run. Add an empty `.archive-ready` file after the run finishes. Keep source and unique deliverables elsewhere. Place `.keep` in a run to pin it.
+
+```sh
+python3 skills/cleanup/scripts/agent_cleanup.py archive --runs outputs/agent-runs/review --destination /Volumes/Data/review
+```
+
+Preview is read-only. Add `--move` to archive eligible runs. Defaults are `--days 7 --keep 2`. Moving requires lsof, temporary disk space for one compressed run and an existing directory on a separate mounted volume. The command skips active or pinned folders, nested repositories, app bundles, links and runs referenced by sibling symlinks. Pin dependencies outside the scanned tree manually. Use this for ordinary generated files. Tar archives omit macOS extended attributes and ACLs.
+
+Each transfer creates a dated directory with `run.tar.gz` and a SHA-256 receipt. Interrupted copies without receipts can be inspected separately. A retry uses a fresh directory. Check the receipt checksum and extract a trusted package into an empty directory with `tar -xzf run.tar.gz -C RESTORE_DIR`.
+
 ## Install
 
 With the [`skills`](https://github.com/vercel-labs/skills) installer, which sets it up for whichever agents you use:
 
 ```sh
-npx skills add luchasarie/agent-cleanup
+npx skills add akira69/agent-cleanup
 ```
 
 Or copy `skills/cleanup` into your agent's skills folder:
@@ -59,7 +71,7 @@ Or copy `skills/cleanup` into your agent's skills folder:
 | GitHub Copilot | `~/.copilot/skills/cleanup` |
 
 ```sh
-git clone https://github.com/luchasarie/agent-cleanup
+git clone https://github.com/akira69/agent-cleanup
 cp -r agent-cleanup/skills/cleanup ~/.claude/skills/     # or ~/.agents/skills/
 ```
 
@@ -134,7 +146,7 @@ Left alone: open PRs, anything touched in the last `--stale-days`, branches crea
 | Conductor | `~/conductor/workspaces`¹ | | |
 | Vibe Kanban | `/var/tmp/vibe-kanban/worktrees` | | cleans orphans on startup |
 
-¹ Not stated in the tool's docs; a missing folder is skipped. If your agent keeps worktrees somewhere else, pass `--agent-root` or [open an issue](https://github.com/luchasarie/agent-cleanup/issues).
+¹ Not stated in the tool's docs; a missing folder is skipped. If your agent keeps worktrees somewhere else, pass `--agent-root` or [open an issue](https://github.com/akira69/agent-cleanup/issues).
 
 Worktrees in any other folder are found through their repository. A scan with `--root` covers every repo under it, and every repo lists all of its worktrees, wherever they live.
 

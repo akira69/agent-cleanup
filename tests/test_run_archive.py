@@ -1,0 +1,100 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "skills/cleanup/scripts"
+sys.path.insert(0, str(SCRIPTS))
+import run_archive as archive
+
+
+class ArchiveTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve() / "runs"
+        self.root.mkdir()
+        self.dest = self.root.parent / "nas"
+        self.dest.mkdir()
+        self.old = self.root / "old"
+        self.new = self.root / "new"
+        for run in (self.old, self.new):
+            run.mkdir()
+            (run / ".archive-ready").touch()
+            (run / "log.txt").write_text("hello")
+        self.age()
+
+    def age(self):
+        past = time.time() - 12 * 86400
+        for path in [*self.old.iterdir(), self.old]:
+            os.utime(path, (past, past))
+
+    def test_cli_preview_and_unmounted_destination(self):
+        args = [sys.executable, str(SCRIPTS / "agent_cleanup.py"), "archive",
+                "--runs", str(self.root), "--destination", str(self.dest), "--keep", "1"]
+        result = subprocess.run(args, capture_output=True, text=True, check=True)
+        self.assertIn(str(self.old), result.stdout)
+        self.assertNotIn(str(self.new), result.stdout)
+        self.assertNotEqual(subprocess.run(args + ["--move"], capture_output=True).returncode, 0)
+        self.assertFalse(list(self.dest.iterdir()))
+        self.assertTrue(self.old.exists())
+
+    def test_retention_and_pins(self):
+        self.assertFalse(archive.candidates(self.root, 7, 2))
+        for name in (".keep", ".active", ".git"):
+            marker = self.old / name
+            marker.touch()
+            self.age()
+            self.assertFalse(archive.candidates(self.root, 7, 1))
+            marker.unlink()
+        self.age()
+        self.assertIn(self.old, archive.candidates(self.root, 7, 1))
+        (self.new / "dep").symlink_to(self.old / "log.txt")
+        self.assertNotIn(self.old, archive.inspect_runs(self.root))
+
+    def test_verified_round_trip(self):
+        entries = archive.inspect_runs(self.root)[self.old]
+        with patch.object(archive, "volume", return_value="test"):
+            remote = archive.store(self.old, entries, self.dest, "test")
+        receipt = json.loads((remote.parent / "receipt.json").read_text())
+        self.assertEqual(receipt["sha256"], archive.digest(remote))
+        with tarfile.open(remote) as package:
+            self.assertEqual(package.extractfile("old/log.txt").read(), b"hello")
+        archive.remove_verified(entries)
+        self.assertFalse(self.old.exists())
+
+    def test_corruption_and_late_write(self):
+        entries = archive.inspect_runs(self.root)[self.old]
+        with patch.object(archive, "volume", return_value="test"), \
+                patch.object(archive, "digest", side_effect=["local", "corrupt"]):
+            with self.assertRaises(ValueError):
+                archive.store(self.old, entries, self.dest, "test")
+        self.assertTrue((self.old / "log.txt").exists())
+        (self.old / "log.txt").write_text("new work")
+        with self.assertRaises(ValueError):
+            archive.remove_verified(entries)
+        self.assertEqual((self.old / "log.txt").read_text(), "new work")
+
+    def test_move_rechecks_after_publication(self):
+        from argparse import Namespace
+        opts = Namespace(runs=self.root, destination=self.dest, move=True, days=7, keep=1)
+        with patch.object(archive, "volume", return_value=("mount", -1, 12)), \
+                patch.object(archive, "idle", side_effect=[True, False]):
+            self.assertEqual(archive.command(opts), 0)
+        self.assertTrue(self.old.exists())
+        with patch.object(archive, "volume", return_value=("mount", -1, 12)), \
+                patch.object(archive, "idle", return_value=True):
+            self.assertEqual(archive.command(opts), 0)
+        self.assertFalse(self.old.exists())
+        self.assertTrue(self.new.exists())
+
+    def test_tracked_output_is_protected(self):
+        subprocess.run(["git", "init", "-q", str(self.root.parent)], check=True)
+        subprocess.run(["git", "-C", str(self.root), "add", "old/log.txt"], check=True)
+        self.assertNotIn(self.old, archive.inspect_runs(self.root))

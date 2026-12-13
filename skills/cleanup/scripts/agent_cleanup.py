@@ -1231,7 +1231,17 @@ def main(argv=None):
                    help="allow `git worktree remove --force` on NEEDS-DECISION worktrees (discards their changes)")
     a.set_defaults(func=cmd_apply)
 
+    archive = sub.add_parser("archive", help="preview or archive marked generated runs to a mounted volume")
+    archive.add_argument("--runs", type=Path, required=True, help="one effort's generated run directory")
+    archive.add_argument("--destination", type=Path, required=True, help="existing folder on the archive volume")
+    archive.add_argument("--days", type=int, default=7, help="minimum idle days")
+    archive.add_argument("--keep", type=int, default=2, help="minimum number of recent runs to keep")
+    archive.add_argument("--move", action="store_true", help="remove eligible runs after verified transfer")
+
     opts = ap.parse_args(argv)
+    if opts.cmd == "archive":
+        import run_archive
+        return run_archive.command(opts)
     if opts.cmd == "scan" and opts.only:
         bad = set(opts.only) - set(CATEGORIES)
         if bad:

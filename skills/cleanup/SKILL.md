@@ -1,16 +1,26 @@
 ---
 name: cleanup
-description: Reclaim disk space and prune branches left behind by AI coding agents - merged or abandoned git worktrees, merged branches, stale build artifacts (node_modules, .venv, target), old archives and backups, package caches, and old agent session logs. Use when the user runs /cleanup, says the disk is full, or asks to clean up worktrees, branches, or storage.
+description: Organize generated development runs, archive completed runs to a NAS, reclaim disk space and prune branches left behind by AI coding agents - merged or abandoned git worktrees, merged branches, stale build artifacts (node_modules, .venv, target), old archives and backups, package caches, and old agent session logs. Use when the user runs /cleanup, says the disk is full, or asks to clean up worktrees, branches, or storage.
 license: MIT
-compatibility: Python 3.9+ and git on macOS, Linux or WSL. gh (GitHub CLI) is optional and lets squash-merged branches be recognised by PR state.
 metadata:
   version: "1.0.0"
-  repository: https://github.com/luchasarie/agent-cleanup
+  repository: https://github.com/akira69/agent-cleanup
 ---
 
 # Cleanup
 
+Python 3.9+ and git on macOS, Linux or WSL. gh (GitHub CLI) is optional and lets squash-merged branches be recognised by PR state.
+
 Free disk space and prune branches with one scan, one confirmation, and one apply. Every deletion goes through `scripts/agent_cleanup.py` in this skill's directory. Right before acting, it re-checks each git item, artifact folder, archive and the trash, and skips anything that changed since the scan.
+
+## Generated builds, logs and traces
+
+Use this workflow separately from the general cleanup scan. Observe project-specific storage and retention instructions first.
+
+1. When an agent chooses a location for large generated outputs, group them by effort and run under an ignored directory such as `outputs/agent-runs/<effort>/<UTC-timestamp>-<unique-id>/`. Keep logs, traces and generated builds together. Keep credentials, source, editable assets, user documents and irreplaceable deliverables outside. Use `.active` during writes. Close writers, remove `.active`, then create an empty `.archive-ready` file when the run is disposable after archiving. A `.keep` file pins it. Never mark mixed legacy directories based on age.
+2. For each effort, preview with `python3 scripts/agent_cleanup.py archive --runs RUNS --destination DEST` using this skill's script path. Check the expected NAS identity and project folder. Inspect links from outside RUNS and pin any dependencies. Keep at least the two latest completed runs and seven days by default.
+3. Append `--move` only for an authorized archive. Use an existing dedicated folder on a separate mounted volume. The command checks for open files with lsof, verifies SHA-256 on readback and rechecks the source. Report retained items, incomplete transfers, receipt locations and measured space recovered. For macOS app bundles or files requiring resource forks, follow the project's metadata-preserving archive procedure.
+4. To restore, compare the package SHA-256 with receipt.json, inspect the tar listing and extract into an empty folder. Check before replacing any newer file.
 
 ## 1. Scope
 
