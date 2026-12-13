@@ -5,7 +5,7 @@
 <h1 align="center">agent-cleanup</h1>
 
 <p align="center">
-  <b>Clean up stale git worktrees, merged branches, <code>node_modules</code>, package caches and agent session logs.</b><br>
+  <b>Archive completed agent runs to a NAS and clean up stale git worktrees, merged branches, <code>node_modules</code>, package caches and agent session logs.</b><br>
   Works as a <code>/cleanup</code> skill in Claude Code, Codex, Cursor, Gemini CLI, OpenCode and GitHub Copilot, or as a standalone Python CLI.
 </p>
 
@@ -20,6 +20,7 @@
 <p align="center">
   <a href="#install">Install</a> ·
   <a href="#use">Use</a> ·
+  <a href="#archive-generated-agent-runs">NAS archiving</a> ·
   <a href="#what-it-finds">What it finds</a> ·
   <a href="#safety">Safety</a> ·
   <a href="#faq">FAQ</a>
@@ -27,9 +28,10 @@
 
 ---
 
-Agents like Claude Code, Codex, Cursor and Conductor run each task in its own git worktree. Each worktree is a full checkout, and many get their own `node_modules` or `.venv`. Tasks get merged and the worktrees stay. Add branches nobody deletes, `backup-before-refactor.tar.gz` files, package caches and months of session logs, and a laptop can lose tens of gigabytes without anyone noticing.
+This fork of [luchasarie/agent-cleanup](https://github.com/luchasarie/agent-cleanup) adds a verified archive workflow for generated builds, traces and logs. Use it with an [Agent Skills](https://agentskills.io) client or from the command line.
 
-`agent-cleanup` finds all of it and sorts what is safe to delete from what still holds unique work. Nothing is deleted until you pick it. It works with any agent that supports [Agent Skills](https://agentskills.io), and you can also run it by hand.
+- **Free space after a merge.** Run `scan` to review worktrees, branches and caches, then `apply` to remove selected items.
+- **Keep older runs on a NAS.** Run [`archive`](#archive-generated-agent-runs) to preview completed runs. With `--move`, it copies eligible runs to a mounted volume, verifies them and removes the local copies.
 
 <p align="center">
   <img src="assets/demo.svg" alt="agent-cleanup scan output: merged worktrees, uv cache and stale node_modules marked REMOVE, a dirty worktree and Codex session logs marked NEEDS-DECISION, 21.4 GB reclaimable" width="820">
@@ -41,18 +43,6 @@ Agents like Claude Code, Codex, Cursor and Conductor run each task in its own gi
     <img src="assets/flow-light.svg" alt="How it works: scan, classify into REMOVE, NEEDS-DECISION, KEEP-ACTIVE or SKIP, confirm once, then apply after re-checking each item" width="820">
   </picture>
 </p>
-
-## Archive generated agent runs
-
-This fork of [agent-cleanup](https://github.com/luchasarie/agent-cleanup) adds verified transfers to a mounted NAS. Use one directory per effort and one subdirectory per run. Add an empty `.archive-ready` file after the run finishes. Keep source and unique deliverables elsewhere. Place `.keep` in a run to pin it.
-
-```sh
-python3 skills/cleanup/scripts/agent_cleanup.py archive --runs outputs/agent-runs/review --destination /Volumes/Data/review
-```
-
-Preview is read-only. Add `--move` to archive eligible runs. Defaults are `--days 7 --keep 2`. Moving requires lsof, temporary disk space for one compressed run and an existing directory on a separate mounted volume. The command skips active or pinned folders, nested repositories, app bundles, links and runs referenced by sibling symlinks. Pin dependencies outside the scanned tree manually. Use this for ordinary generated files. Tar archives omit macOS extended attributes and ACLs.
-
-Each transfer creates a dated directory with `run.tar.gz` and a SHA-256 receipt. Interrupted copies without receipts can be inspected separately. A retry uses a fresh directory. Check the receipt checksum and extract a trusted package into an empty directory with `tar -xzf run.tar.gz -C RESTORE_DIR`.
 
 ## Install
 
@@ -78,6 +68,8 @@ cp -r agent-cleanup/skills/cleanup ~/.claude/skills/     # or ~/.agents/skills/
 Requirements: Python 3.9+ and git, on macOS, Linux or WSL. The [GitHub CLI](https://cli.github.com) (`gh`) is optional. With it, branches that were squash-merged on GitHub show up as merged by their PR state. Without it, a content check still catches most of them.
 
 ## Use
+
+For generated runs, see [NAS archiving](#archive-generated-agent-runs). The steps below cover ordinary cleanup.
 
 In your agent, type `/cleanup`, or ask something like *"my disk is full, clean up"* or *"delete merged worktrees"*. The agent:
 
@@ -114,6 +106,71 @@ python3 $S apply --remote 14             # remote branches need --remote here to
 | `--base` | per repo | Base branch (default: `origin/HEAD`, then `main`/`master`) |
 | `--agent-root DIR` | | Another folder where an agent keeps worktrees (also `AGENT_CLEANUP_WORKTREE_ROOTS`) |
 | `--json` | | Print the plan as JSON |
+
+## Archive generated agent runs
+
+Give each development effort its own directory under an ignored output path. Point `--runs` at the **effort directory**. Each immediate subdirectory represents one run.
+
+```text
+outputs/agent-runs/review/
+├── 2026-04-01-a/    # .archive-ready, builds/, logs/, traces/
+├── 2026-04-09-b/    # .keep
+└── 2026-04-10-c/    # .active
+```
+
+### Set up an agent
+
+Add a rule like this to the project's agent instructions and specify the approved archive location. Installing the skill alone schedules no transfers.
+
+> Write generated files to a unique run folder and create `.active` before writing. After all writers close, remove `.active` and create an empty `.archive-ready` file at the run root. Pin dependencies with `.keep`. At task wrap-up, preview completed runs for this effort. Move them only when the project authorizes archiving to the mounted destination.
+
+Keep source, credentials and unique deliverables outside these folders. The command excludes runs with tracked files, nested repositories, app bundles, Photos libraries, hard-linked files or symlinks. It also protects sibling runs targeted by detected symlinks. Use `.keep` for dependencies outside the scan. Use a platform-specific backup tool for files requiring macOS extended attributes or ACLs.
+
+### Preview and move
+
+From your project directory, adjust the script and NAS paths for your installation. For a repository checkout, set `S` to the absolute path of `skills/cleanup/scripts/agent_cleanup.py`.
+
+```sh
+S="$HOME/.codex/skills/cleanup/scripts/agent_cleanup.py"
+RUNS="outputs/agent-runs/review"
+DEST="/Volumes/Data/review"
+python3 "$S" archive --runs "$RUNS" --destination "$DEST"
+```
+
+Preview lists candidates. By default, `--keep 2` protects the two newest eligible runs even if both are old. Of the remainder, only runs whose newest modification is older than `--days 7` qualify. Marker files count toward that age. Both settings require positive integers.
+
+Confirm the intended share is mounted and the destination directory exists on a separate volume. Moving requires `lsof` and enough temporary space for one compressed run. **The following command processes every eligible run without another prompt.** It recomputes eligibility each time.
+
+```sh
+python3 "$S" archive --runs "$RUNS" --destination "$DEST" --days 7 --keep 2 --move
+```
+
+The move checks for open files and changes, creates a dated folder per run, reads back `run.tar.gz` and compares its SHA-256 with the local package. It records the original path, archive path and digest in `receipt.json`, then rechecks the source before local removal.
+
+| Result | Meaning |
+|---|---|
+| `SKIP` | The run was busy or changed before packaging. |
+| `VERIFIED` | The remote package and receipt passed verification. |
+| `RETAINED` | The final checks prevented local removal. |
+| `MOVED` | Local removal completed. |
+
+If a transfer stops, inspect the last reported path. Treat folders without a verified receipt as incomplete. Retrying creates a fresh folder. If removal stopped partway through, check the verified package before restoring missing files.
+
+### Restore a run
+
+In the dated archive folder, check the original path in `receipt.json`. For a trusted archive, run this block to verify the checksum, list the contents and extract into a new directory. Review the restored files before copying them back.
+
+```sh
+(
+  set -e
+  expected=$(python3 -c 'import json; print(json.load(open("receipt.json"))["sha256"])')
+  printf '%s  run.tar.gz\n' "$expected" | shasum -a 256 -c -
+  tar -tzf run.tar.gz
+  restore_dir=$(mktemp -d)
+  tar -xzf run.tar.gz -C "$restore_dir"
+  printf 'Restored to %s\n' "$restore_dir"
+)
+```
 
 ## What it finds
 
@@ -152,15 +209,17 @@ Worktrees in any other folder are found through their repository. A scan with `-
 
 ## Safety
 
+These rules cover `scan` and `apply`. The [archive workflow](#archive-generated-agent-runs) records a separate receipt for each transfer.
+
 - **`scan` doesn't change your files.** It runs git with optional locks off, so it doesn't refresh the index. The merge check may leave a few loose objects that `git gc` removes later. `--fetch` updates remote-tracking refs.
 - **Deletion takes a pick.** `apply --recommended` takes REMOVE items only. NEEDS-DECISION items need their id. KEEP-ACTIVE and SKIP items are refused even by id. Remote branches need `--remote` on both scan and apply.
 - **Re-checked before acting.** `apply` re-runs the classification. A worktree with a new commit or file, an archive or backup with any change inside, a trash with new items: each is skipped. Plans older than 24 hours are refused.
 - **git does the removal.** `git worktree remove` without `--force`, so git itself refuses a worktree that has changes. `--force` exists for when you've decided to throw those changes away.
 - **Nothing unmerged is orphaned.** A branch with unmerged work is kept when its worktree goes. A detached worktree's commits, and a deleted branch's commits that no remote has, are saved under `refs/agent-cleanup/` first. A remote branch is deleted with a lease, so the push fails if anyone pushed to it after the scan.
 - **Unknown means hands off.** If running processes can't be listed, every worktree counts as in use. If `git status` fails, the worktree needs a decision.
-- **Logged.** Every action is appended to `~/.local/state/agent-cleanup/history.jsonl`.
+- **Logged.** Each cleanup action is appended to `~/.local/state/agent-cleanup/history.jsonl`.
 
-Use `--dry-run` to see the exact commands first.
+Use `apply --dry-run` to preview cleanup commands.
 
 ## FAQ
 
@@ -186,7 +245,7 @@ No. Build artifacts are only offered in projects where no file was touched for `
 
 ### Can I use it without an AI agent?
 
-Yes. `skills/cleanup/scripts/agent_cleanup.py` is a standalone Python script with no dependencies beyond the standard library and git. See [Without an agent](#without-an-agent).
+Yes. Keep `agent_cleanup.py` and `run_archive.py` together in the scripts directory. The CLI uses Python 3.9+ and Git. Archive moves also require `lsof`. See [Without an agent](#without-an-agent).
 
 ### Does it delete branches on GitHub?
 
@@ -198,7 +257,7 @@ Only when you pass `--remote` to both `scan` and `apply`, and only branches whos
 python3 -m unittest discover -s tests -v
 ```
 
-The tests build real repositories (squash merges, dirty, deleted, detached and rebasing worktrees, ignored secrets, orphans, a remote that moves after the scan, stale artifacts, trash and agent logs) in a temp dir with a throwaway `HOME`. CI runs them on Ubuntu and macOS.
+The tests build real repositories (squash merges, dirty, deleted, detached and rebasing worktrees, ignored secrets, orphans, a remote that moves after the scan, stale artifacts, trash and agent logs) in a temp dir with a throwaway `HOME`. Archive tests cover retention, pinned and tracked files, missing mounts, checksum failures, late writes and recovery. The CI workflow targets Ubuntu and macOS.
 
 PRs that add an agent's worktree or log location are welcome. Please include a link to where the agent documents it.
 
