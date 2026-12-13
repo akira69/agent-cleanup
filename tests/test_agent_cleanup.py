@@ -25,7 +25,9 @@ class Fixture(unittest.TestCase):
                         AGENT_CLEANUP_NO_GH="1", GIT_CONFIG_NOSYSTEM="1",
                         GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
                         GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
-        self.env.pop("CODEX_HOME", None)
+        for key in ("CODEX_HOME", "COPILOT_HOME", "XDG_CONFIG_HOME", "AGENT_CLEANUP_WORKTREE_ROOTS",
+                    "AGENT_CLEANUP_VSCODE_USER", "AGENT_CLEANUP_PROTECT"):
+            self.env.pop(key, None)
         self.dev = self.tmp / "dev"
         self.dev.mkdir()
         self.origin = self.tmp / "origin.git"
@@ -91,6 +93,93 @@ class Fixture(unittest.TestCase):
 
 
 class ScanTests(Fixture):
+    def test_copilot_worktree_alias_and_recent_chat_block_apply(self):
+        container = self.dev / "app.worktrees"
+        container.mkdir()
+        wt = self.worktree("app.worktrees/task one", "feature")
+        self.commit(wt, "file", "new")
+        self.git("merge", "--ff-only", "feature")
+        self.git("push", "-q", "origin", "main")
+        self.age(wt)
+        alias = self.home / ".codex/worktrees"
+        alias.parent.mkdir()
+        alias.symlink_to(container)
+        row = self.find(self.scan("--agent-root", str(container), "--root", str(alias)), "worktree", str(wt))
+        self.assertEqual(row["class"], "REMOVE")
+        workspace = self.tmp / "Code/User/workspaceStorage/id"
+        self.env["AGENT_CLEANUP_VSCODE_USER"] = str(self.tmp / "Code/User")
+        (workspace / "chatSessions").mkdir(parents=True)
+        (workspace / "workspace.json").write_text(json.dumps({"folder": wt.as_uri()}))
+        result = self.cli("apply", str(row["id"]), "--force")
+        self.assertIn("skipped", result.stdout)
+        self.assertTrue(wt.exists())
+        self.assertEqual(self.find(self.scan(), "worktree", str(wt))["class"], "SKIP")
+
+    def test_run_and_pin_protect_enclosing_deletions(self):
+        outer = self.dev / "project-backup"
+        run = outer / "outputs/agent-runs/test/one"
+        (run / "node_modules").mkdir(parents=True)
+        (run / ".archive-ready").touch()
+        (run / "bundle.zip").touch()
+        for path in [*outer.rglob("*"), outer]:
+            os.utime(path, (OLD, OLD))
+        rows = self.scan("--root", str(run))
+        self.assertFalse([i for i in rows if str(outer) in i["path"] and i["class"] != "SKIP"])
+        self.assertTrue(run.exists())
+
+    def test_other_agent_pin_after_scan_and_unknown_worktree(self):
+        project = self.dev / "plain"
+        modules = project / "node_modules"
+        modules.mkdir(parents=True)
+        unknown = self.dev / "app.worktrees/unknown/node_modules"
+        unknown.mkdir(parents=True)
+        for path in (modules, project, unknown, unknown.parent, unknown.parent.parent):
+            os.utime(path, (OLD, OLD))
+        rows = self.scan()
+        self.assertFalse([i for i in rows if "unknown" in str(i)])
+        row = self.find(rows, "artifacts", str(project))
+        self.env["AGENT_CLEANUP_PROTECT"] = str(project)
+        self.assertIn("skipped", self.cli("apply", str(row["id"])).stdout)
+        del self.env["AGENT_CLEANUP_PROTECT"]
+        (modules / ".active").touch()
+        self.assertIn("skipped", self.cli("apply", str(row["id"])).stdout)
+        self.assertTrue(modules.exists())
+
+    def test_session_history_is_review_only(self):
+        paths = [self.home / ".copilot/session-state", self.home / ".codex/sessions",
+                 self.home / ".codex/archived_sessions", self.tmp / "Code/User/workspaceStorage/x/chatSessions",
+                 self.tmp / "Code/User/globalStorage/github.copilot-chat"]
+        self.env["AGENT_CLEANUP_VSCODE_USER"] = str(self.tmp / "Code/User")
+        for path in paths:
+            path.mkdir(parents=True)
+            (path / "old.jsonl").write_text("private")
+            os.utime(path / "old.jsonl", (OLD, OLD))
+        rows = self.scan("--only", "agents")
+        self.assertEqual({r["path"] for r in rows}, set(map(str, paths)))
+        self.assertTrue(all(r["class"] == "SKIP" for r in rows))
+        self.assertNotIn("private", json.dumps([r["note"] for r in rows]))
+        self.assertEqual(self.cli("apply", *[str(i["id"]) for i in rows]).returncode, 1)
+        self.assertTrue(all((p / "old.jsonl").exists() for p in paths))
+
+    def test_locked_checkout_and_new_output_block_artifacts(self):
+        self.commit(self.repo, ".gitignore", "node_modules/\n", old=True)
+        wt = self.worktree("task", "task")
+        modules = wt / "node_modules"
+        modules.mkdir()
+        self.age(wt)
+        row = self.find(self.scan("--only", "artifacts"), "artifacts", str(wt))
+        self.git("worktree", "lock", str(wt))
+        self.assertIn("skipped", self.cli("apply", str(row["id"])).stdout)
+        self.git("worktree", "unlock", str(wt))
+        (modules / "fresh").touch()
+        self.assertIn("skipped", self.cli("apply", str(row["id"])).stdout)
+        self.assertTrue(modules.exists())
+
+    def test_replaced_worktree_has_unknown_owner(self):
+        wt = self.worktree("task", "task")
+        (wt / ".git").unlink()
+        self.assertEqual(self.find(self.scan(), "worktree", str(wt))["class"], "SKIP")
+
     def test_grouped_artifacts_and_parent_count_once(self):
         rows = [
             dict(kind="artifacts", path="/app", size=700, paths=["/app/lib/modules", "/app/cache"],
@@ -505,7 +594,7 @@ class ApplyTests(Fixture):
         out = self.cli("scan", "--json", "--min-size", "0", "--only", "agents").stdout
         item = json.loads(out)["items"][0]
         self.cli("apply", str(item["id"]))
-        self.assertFalse((proj / "s.jsonl").exists())
+        self.assertTrue((proj / "s.jsonl").exists())
         self.assertTrue((proj / "memory" / "MEMORY.md").exists())
 
     def test_build_output_needs_decision(self):
@@ -535,7 +624,7 @@ class ApplyTests(Fixture):
         proj = self.dev / "old-site"
         (proj / "node_modules" / "a").mkdir(parents=True)
         (proj / "package.json").write_text("{}")
-        for p in (proj / "node_modules", proj / "package.json", proj):
+        for p in (proj / "node_modules/a", proj / "node_modules", proj / "package.json", proj):
             os.utime(p, (OLD, OLD))
         item = self.find(self.scan(), "artifacts", "old-site")
         self.assertEqual(item["size"], sum(item["path_sizes"].values()))

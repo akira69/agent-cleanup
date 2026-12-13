@@ -130,8 +130,8 @@ def remove_verified(entries):
 def command(opts):
     try:
         root = opts.runs.resolve(strict=True)
-        if opts.days < 1 or opts.keep < 1 or opts.runs.is_symlink() or root.is_mount():
-            raise ValueError("Use a real run directory and positive retention values")
+        if opts.days < 7 or opts.keep < 2 or opts.runs.is_symlink() or root.is_mount():
+            raise ValueError("Use a real run directory and retain at least seven days and two eligible runs")
         plan = candidates(root, opts.days, opts.keep)
         if not opts.move:
             for run in plan:
@@ -148,6 +148,10 @@ def command(opts):
                 continue
             remote = store(run, entries, destination, identity)
             print("VERIFIED", remote)
+            receipt = json.loads((remote.parent / "receipt.json").read_text())
+            if (receipt != {"source": str(run), "archive": str(remote), "sha256": digest(remote)}
+                    or volume(destination) != identity):
+                raise ValueError("Archive or receipt changed before removal")
             if (volume(destination) != identity or not remote.is_file() or not idle(run)
                     or candidates(root, opts.days, opts.keep).get(run) != entries):
                 print("RETAINED", run)

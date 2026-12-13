@@ -5,7 +5,7 @@
 <h1 align="center">agent-cleanup</h1>
 
 <p align="center">
-  <b>Archive completed agent runs to a NAS and clean up stale git worktrees, merged branches, <code>node_modules</code>, package caches and agent session logs.</b><br>
+  <b>Archive completed agent runs to a NAS and clean up stale git worktrees, merged branches, <code>node_modules</code>, package caches and logs. Review session history without deleting it.</b><br>
   Works as a <code>/cleanup</code> skill in Claude Code, Codex, Cursor, Gemini CLI, OpenCode and GitHub Copilot, or as a standalone Python CLI.
 </p>
 
@@ -34,7 +34,7 @@ This fork of [luchasarie/agent-cleanup](https://github.com/luchasarie/agent-clea
 - **Keep older runs on a NAS.** Run [`archive`](#archive-generated-agent-runs) to preview completed runs. With `--move`, it copies eligible runs to a mounted volume, verifies them and removes the local copies.
 
 <p align="center">
-  <img src="assets/demo.svg" alt="agent-cleanup scan output: merged worktrees, uv cache and stale node_modules marked REMOVE, a dirty worktree and Codex session logs marked NEEDS-DECISION, 21.4 GB reclaimable" width="820">
+  <img src="assets/demo.svg" alt="agent-cleanup scan output: merged worktrees, uv cache and stale node_modules marked REMOVE, a dirty worktree and Codex diagnostic logs marked NEEDS-DECISION, 21.4 GB reclaimable" width="820">
 </p>
 
 <p align="center">
@@ -66,6 +66,34 @@ cp -r agent-cleanup/skills/cleanup ~/.claude/skills/     # or ~/.agents/skills/
 ```
 
 Requirements: Python 3.9+ and git, on macOS, Linux or WSL. The [GitHub CLI](https://cli.github.com) (`gh`) is optional. With it, branches that were squash-merged on GitHub show up as merged by their PR state. Without it, a content check still catches most of them.
+
+### Share one installation between Codex and VS Code
+
+From a trusted checkout on macOS, Linux or WSL, run the following command after installation and after pulling updates.
+
+```sh
+python3 scripts/install_shared.py
+```
+
+The installer maintains `SKILL.md` and both Python scripts in `$CODEX_HOME/skills/cleanup` (default `~/.codex/skills/cleanup`). It links [Copilot's personal skill folder](https://code.visualstudio.com/docs/agents/reference/agent-skills-reference) at `~/.copilot/skills/cleanup` to that directory. Both clients must see the same filesystem and home directory.
+
+An identical installation can be adopted. The installer records file hashes beside the skill in `.cleanup-install.json`. It stops if a managed file differs from both the recorded and incoming versions, or if the Copilot path belongs to another installation. Back up and reconcile those files before retrying. Extra files are left alone.
+
+Open a new Copilot Chat and type `/cleanup`. Select the skill and ask for a preview only, without fetching or applying. If the suggestion is missing, reload the window and check the active chat provider, profile, skill settings and link target. Model access and terminal permissions are separate from discovery. To preview directly without replacing either client's saved plan, use a temporary state directory.
+
+```sh
+XDG_STATE_HOME="$(mktemp -d)" python3 ~/.copilot/skills/cleanup/scripts/agent_cleanup.py scan --only agents --all --min-size 0
+```
+
+To roll back Copilot discovery, run `python3 scripts/install_shared.py --unlink`. This removes only the managed link. To roll back the shared files, run the installer from a trusted previous version that includes it, or restore your backup and its matching hash record.
+
+### Worktrees and session history
+
+[VS Code sessions](https://code.visualstudio.com/docs/agents/run/worktrees) can share a checkout or work in separate Git worktrees. [Copilot CLI](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference) defaults to `<repo>.worktrees/` and supports custom locations. Use `scan --repo /path/to/repo --only git,artifacts --all` to include registered sibling worktrees. Use `--agent-root` for additional checkout roots. A branch name or folder suffix cannot establish who created it. Unverified entries in Copilot containers are skipped. Aliases and overlapping roots count once.
+
+`scan --only agents --all --min-size 0` reports session storage as **SKIP**. It measures files without reading conversations. The scanner checks Code and Code - Insiders under `~/Library/Application Support` on macOS and `$XDG_CONFIG_HOME` (default `~/.config`) on Linux. It looks for `User/workspaceStorage/*/{chatSessions,chatEditingSessions}`, empty-window chats and `User/globalStorage/github.copilot-chat`. These are local implementation details and can vary. The extension directory includes other state, so its size is an upper bound for chat history. Set `AGENT_CLEANUP_VSCODE_USER` to an additional local User directory if needed.
+
+Recent chat files mapped by a local single-folder `workspace.json` protect the checkout during scan and apply. Process working directories, Git locks, recent changes and run markers provide additional checks. Idle editors, remote sessions, multi-root workspaces and unsaved buffers may be invisible. Pin uncertain paths in both clients with `AGENT_CLEANUP_PROTECT` (colon-separated absolute paths), or place `.keep` in the folder. Keep these settings local. The clients share the last plan by default. Rescan and confirm the current IDs if another session has scanned since your preview.
 
 ## Use
 
@@ -137,9 +165,9 @@ DEST="/Volumes/Data/review"
 python3 "$S" archive --runs "$RUNS" --destination "$DEST"
 ```
 
-Preview lists candidates. By default, `--keep 2` protects the two newest eligible runs even if both are old. Of the remainder, only runs whose newest modification is older than `--days 7` qualify. Marker files count toward that age. Both settings require positive integers.
+Preview lists candidates. By default, `--keep 2` protects the two newest eligible runs even if both are old. Of the remainder, only runs whose newest modification is older than `--days 7` qualify. Marker files count toward that age. Seven days and two eligible runs are enforced minimums. Increase either for stricter retention.
 
-Confirm the intended share is mounted and the destination directory exists on a separate volume. Moving requires `lsof` and enough temporary space for one compressed run. **The following command processes every eligible run without another prompt.** It recomputes eligibility each time.
+Keep private paths and expected NAS identity in local configuration. Verify the actual mount source and any project identity marker before authorizing a move. The script checks mount and directory continuity but cannot authenticate a particular NAS. Confirm the intended share is mounted and the destination directory exists on a separate volume. Moving requires `lsof` and enough temporary space for one compressed run. **The following command processes every eligible run without another prompt.** It recomputes eligibility each time.
 
 ```sh
 python3 "$S" archive --runs "$RUNS" --destination "$DEST" --days 7 --keep 2 --move
@@ -188,7 +216,8 @@ Each row shows the size of that item on its own. The total counts overlapping pa
 | `build-output` | `dist`, `build`, `out`, `coverage`, `.venv`, `venv` in the same projects. They may hold a release, an export or hand-installed packages. | NEEDS-DECISION |
 | `archive` / `backup` | `.zip`, `.tar.gz`, `.dump`, `.sql`, `.bak` files and `*.bak-*`, `*-backup(s)`, `*.old` folders untouched for `--stale-days` and not tracked by git | NEEDS-DECISION |
 | `cache` | npm, pnpm, yarn, bun, pip, uv, Go build, Homebrew, Xcode DerivedData, Docker build cache. Cleared with the tool's own command where it has one. | REMOVE |
-| `agent-data` | Session logs older than `--keep-days` (see below). Claude Code's `memory/` files are never touched. | NEEDS-DECISION |
+| `session-storage` | Chat history and session storage | SKIP |
+| `agent-data` | Other agent logs and checkpoints older than `--keep-days` | NEEDS-DECISION |
 | `trash` | The desktop trash | NEEDS-DECISION |
 
 Left alone: open PRs, anything touched in the last `--stale-days`, branches created recently but not yet committed to, the main checkout and base branch, long-lived branches (`develop`, `staging`, `release/*`, …), branches that track a live remote branch, locked worktrees, worktrees mid-rebase, worktrees a running process is inside (so an agent mid-task keeps its checkout), and worktrees on a drive that isn't mounted.
@@ -198,6 +227,7 @@ Left alone: open PRs, anything touched in the last `--stale-days`, branches crea
 | Agent | Worktrees | Logs and state | Built-in retention |
 |---|---|---|---|
 | Claude Code | `<repo>/.claude/worktrees/` (via `git worktree list`) | `~/.claude/projects`, `file-history`, `debug`, `shell-snapshots`, `paste-cache` | `cleanupPeriodDays` (default 30) |
+| VS Code / Copilot | Git registration, including `<repo>.worktrees/` | VS Code User storage and `$COPILOT_HOME` (default `~/.copilot`) session-state, session-store.db and logs | review only |
 | Codex | `$CODEX_HOME/worktrees` | `$CODEX_HOME/sessions`, `archived_sessions`, `log` | none |
 | Gemini CLI | | `~/.gemini/tmp` | `general.sessionRetention` (default 30d) |
 | OpenCode | | `~/.local/share/opencode/snapshot`, `log` | none; `"snapshot": false` turns snapshots off |
@@ -218,7 +248,7 @@ These rules cover `scan` and `apply`. The [archive workflow](#archive-generated-
 - **Re-checked before acting.** `apply` re-runs the classification. A worktree with a new commit or file, an archive or backup with any change inside, a trash with new items: each is skipped. Plans older than 24 hours are refused.
 - **git does the removal.** `git worktree remove` without `--force`, so git itself refuses a worktree that has changes. `--force` exists for when you've decided to throw those changes away.
 - **Nothing unmerged is orphaned.** A branch with unmerged work is kept when its worktree goes. A detached worktree's commits, and a deleted branch's commits that no remote has, are saved under `refs/agent-cleanup/` first. A remote branch is deleted with a lease, so the push fails if anyone pushed to it after the scan.
-- **Unknown means hands off.** If running processes can't be listed, every worktree counts as in use. If `git status` fails, the worktree needs a decision.
+- **Unknown means hands off.** If running processes can't be listed, every worktree counts as in use. If `git status` fails, the worktree is skipped.
 - **Logged.** Each cleanup action is appended to `~/.local/state/agent-cleanup/history.jsonl`.
 
 Use `apply --dry-run` to preview cleanup commands.
@@ -231,7 +261,7 @@ Run `/cleanup` in your agent, or run the script by hand with `python3 ~/.claude/
 
 ### How do I free up disk space used by Claude Code?
 
-Claude Code keeps task worktrees in `<repo>/.claude/worktrees/` and logs in `~/.claude/projects`, `file-history`, `debug`, `shell-snapshots` and `paste-cache`. `agent-cleanup` offers merged worktrees for removal and logs older than `--keep-days` (30 by default) for a decision. Your `memory/` files are never touched. To stop logs piling up again, lower `cleanupPeriodDays` in Claude Code's settings.
+Claude Code keeps task worktrees in `<repo>/.claude/worktrees/` and logs in `~/.claude/projects`, `file-history`, `debug`, `shell-snapshots` and `paste-cache`. `agent-cleanup` offers merged worktrees for removal and logs older than `--keep-days` (30 by default) for a decision. Project transcripts and memory are review-only. To stop logs piling up again, lower `cleanupPeriodDays` in Claude Code's settings.
 
 ### Where do Codex, Cursor and other agents keep their worktrees?
 
