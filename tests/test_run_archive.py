@@ -35,9 +35,31 @@ class ArchiveTest(unittest.TestCase):
         for path in [*self.old.iterdir(), self.old]:
             os.utime(path, (past, past))
 
+    def third_run(self):
+        third = self.root / "third"
+        third.mkdir()
+        (third / ".archive-ready").touch()
+
+    def test_retention_floor_and_order(self):
+        from argparse import Namespace
+        for days, keep in ((6, 2), (7, 1)):
+            opts = Namespace(runs=self.root, destination=self.dest, move=True, days=days, keep=keep)
+            self.assertEqual(archive.command(opts), 1)
+        for age in (1, 9, 10, 20):
+            run = self.root / str(age)
+            run.mkdir()
+            (run / ".archive-ready").touch()
+            stamp = time.time() - age * 86400
+            for path in (run, run / ".archive-ready"):
+                os.utime(path, (stamp, stamp))
+        for path in (self.new, self.old):
+            (path / ".keep").touch()
+        self.assertEqual([p.name for p in archive.candidates(self.root, 7, 2)], ["10", "20"])
+
     def test_cli_preview_and_unmounted_destination(self):
+        self.third_run()
         args = [sys.executable, str(SCRIPTS / "agent_cleanup.py"), "archive",
-                "--runs", str(self.root), "--destination", str(self.dest), "--keep", "1"]
+                "--runs", str(self.root), "--destination", str(self.dest), "--keep", "2"]
         result = subprocess.run(args, capture_output=True, text=True, check=True)
         self.assertIn(str(self.old), result.stdout)
         self.assertNotIn(str(self.new), result.stdout)
@@ -83,7 +105,8 @@ class ArchiveTest(unittest.TestCase):
 
     def test_move_rechecks_after_publication(self):
         from argparse import Namespace
-        opts = Namespace(runs=self.root, destination=self.dest, move=True, days=7, keep=1)
+        self.third_run()
+        opts = Namespace(runs=self.root, destination=self.dest, move=True, days=7, keep=2)
         with patch.object(archive, "volume", return_value=("mount", -1, 12)), \
                 patch.object(archive, "idle", side_effect=[True, False]):
             self.assertEqual(archive.command(opts), 0)
@@ -93,6 +116,22 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(archive.command(opts), 0)
         self.assertFalse(self.old.exists())
         self.assertTrue(self.new.exists())
+
+    def test_receipt_changed_after_publish(self):
+        from argparse import Namespace
+        self.third_run()
+        opts = Namespace(runs=self.root, destination=self.dest, move=True, days=7, keep=2)
+        store = archive.store
+
+        def tamper(*args):
+            remote = store(*args)
+            (remote.parent / "receipt.json").write_text("{}")
+            return remote
+
+        with patch.object(archive, "volume", return_value=("mount", -1, 12)), \
+                patch.object(archive, "idle", return_value=True), patch.object(archive, "store", tamper):
+            self.assertEqual(archive.command(opts), 1)
+        self.assertTrue(self.old.exists())
 
     def test_tracked_output_is_protected(self):
         subprocess.run(["git", "init", "-q", str(self.root.parent)], check=True)
