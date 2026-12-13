@@ -910,7 +910,8 @@ def scan(opts):
         if i["size"] or not i["path"] or i["kind"] == "branch" or i["class"] in ("KEEP-ACTIVE", "SKIP"):
             return i["size"]
         if "paths" in i:
-            return sum(du(p) for p in i["paths"])
+            i["path_sizes"] = {p: du(p) for p in i["paths"]}
+            return unique_bytes([i])
         return du(i["path"])
 
     with cf.ThreadPoolExecutor(8) as ex:
@@ -926,6 +927,34 @@ def scan(opts):
     return items
 
 
+def unique_bytes(items):
+    """Count whole directories once, including any separately listed children."""
+    sizes = {}
+    extra = 0
+    legacy_groups = []
+    for entry in items:
+        if "path_sizes" in entry:
+            sizes.update(entry["path_sizes"])
+        elif "paths" in entry:
+            # Older plans only recorded one combined size for a project's artifacts.
+            legacy_groups.append(entry)
+        elif not entry["path"] or entry["kind"] == "agent-data":
+            # Docker estimates and filtered subsets have no whole-directory target.
+            extra += entry["size"]
+        elif entry["size"]:
+            sizes[entry["path"]] = entry["size"]
+
+    roots = {Path(path): size for path, size in sizes.items()}
+    for path, size in roots.items():
+        if not any(parent in roots for parent in path.parents):
+            extra += size
+    for group in legacy_groups:
+        project = Path(group["path"])
+        if project not in roots and not any(parent in roots for parent in project.parents):
+            extra += group["size"]
+    return extra
+
+
 def render(items, show_all: bool):
     header = {
         "REMOVE": "REMOVE: safe to reclaim (merged, regenerable, or already gone)",
@@ -934,12 +963,17 @@ def render(items, show_all: bool):
         "SKIP": "SKIP: never touched",
     }
     lines = []
+    recommended = [i for i in items if i["class"] == "REMOVE"]
+    review = [i for i in items if i["class"] == "NEEDS-DECISION"]
+    rec = unique_bytes(recommended)
+    combined = unique_bytes(recommended + review)
     for cls in CLASSES:
         group = [i for i in items if i["class"] == cls]
         if not group:
             continue
-        total = sum(i["size"] for i in group)
-        lines.append(f"\n{header[cls]}  [{len(group)} item(s), {human(total)}]")
+        total = combined - rec if cls == "NEEDS-DECISION" else unique_bytes(group)
+        suffix = " additional" if cls == "NEEDS-DECISION" else ""
+        lines.append(f"\n{header[cls]}  [{len(group)} item(s), {human(total)}{suffix}]")
         if cls in ("KEEP-ACTIVE", "SKIP") and not show_all:
             lines.append("  (listed with --all)")
             continue
@@ -949,9 +983,7 @@ def render(items, show_all: bool):
             why = (f"{i['branch']} · " if i.get("branch") else "") + i["note"]
             lines.append(f"  {i['id']:>3}  {size:>9}  {i['kind']:<15} {where}")
             lines.append(f"  {'':>3}  {'':>9}  {'':<15} {why}")
-    rec = sum(i["size"] for i in items if i["class"] == "REMOVE")
-    nd = sum(i["size"] for i in items if i["class"] == "NEEDS-DECISION")
-    lines.append(f"\nReclaimable: {human(rec)} recommended (REMOVE), up to {human(rec + nd)} with NEEDS-DECISION.")
+    lines.append(f"\nReclaimable: {human(rec)} recommended (REMOVE), up to {human(combined)} with NEEDS-DECISION.")
     return "\n".join(lines)
 
 
@@ -1122,6 +1154,18 @@ def describe(i):
     }.get(k, f"delete {short(i['path'])}")
 
 
+def execute_measured(entry, opts):
+    """Measure at execution time because prior actions may have removed overlapping paths."""
+    if opts.dry_run or entry["kind"] in ("branch", "remote-branch"):
+        return execute(entry, opts), 0
+    if not entry["path"]:  # Docker supplies an estimate without a local directory.
+        return execute(entry, opts), entry["size"]
+    targets = entry.get("paths", [entry["path"]])
+    before = {path: du(path) for path in targets}
+    result = execute(entry, opts)
+    return result, sum(max(size - du(path), 0) for path, size in before.items())
+
+
 def cmd_apply(opts):
     if not PLAN_FILE.exists():
         print("No plan found. Run `scan` first.", file=sys.stderr)
@@ -1173,14 +1217,11 @@ def cmd_apply(opts):
             if "paths" in i:  # only dirs that still qualify now
                 i = dict(i, paths=[p for p in i["paths"] if p in cur["paths"]])
             try:
-                result, ok = execute(i, opts), True
+                result, change = execute_measured(i, opts)
+                freed += change
+                ok = True
             except Exception as e:  # report and continue with the rest
                 result, ok = f"failed: {e}", False
-        if ok and not opts.dry_run:
-            if i["kind"] in ("cache", "agent-data", "trash"):
-                freed += max(i["size"] - (du(i["path"]) if i["path"] else 0), 0)
-            else:
-                freed += i["size"]
         failures += not ok
         print(f"{label}: {result}")
         if not opts.dry_run:

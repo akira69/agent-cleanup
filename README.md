@@ -174,6 +174,8 @@ In the dated archive folder, check the original path in `receipt.json`. For a tr
 
 ## What it finds
 
+Each row shows the size of that item on its own. The total counts overlapping paths once. For example, if a 1 GB worktree contains 300 MB of recommended dependencies, removing the whole worktree adds about 700 MB to the recommended cleanup. The review heading shows that additional space. Actual disk savings can vary with shared storage and cache pruning.
+
 | Kind | What | Class |
 |---|---|---|
 | `worktree` | Worktrees whose branch was merged (by PR, or because merging it changes nothing on the base branch, which catches squash and rebase merges) | REMOVE |

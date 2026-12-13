@@ -91,6 +91,26 @@ class Fixture(unittest.TestCase):
 
 
 class ScanTests(Fixture):
+    def test_grouped_artifacts_and_parent_count_once(self):
+        rows = [
+            dict(kind="artifacts", path="/app", size=700, paths=["/app/lib/modules", "/app/cache"],
+                 path_sizes={"/app/lib/modules": 500, "/app/cache": 200}),
+            dict(kind="worktree", path="/app/lib", size=800),
+            dict(kind="archive", path="/app/library", size=30),
+            dict(kind="cache", path="", size=10),
+        ]
+        for i, row in enumerate(rows):
+            row.update({"id": i, "note": "", "class": "REMOVE" if i == 0 else "NEEDS-DECISION"})
+        self.assertEqual(self.call(f"a.unique_bytes({rows!r})"), 1040)
+        output = self.call(f"a.render({rows!r}, False)")
+        self.assertIn("340 B additional", output)
+        self.assertIn("700 B recommended", output)
+        self.assertIn("up to 1 KB", output)
+        rows[1]["path"] = "/app"
+        del rows[0]["path_sizes"]
+        self.assertEqual(self.call(f"a.unique_bytes({rows!r})"), 810)
+
+
     def test_squash_merged_worktree_is_remove(self):
         wt = self.worktree("app-feat", "feat")
         self.commit(wt, "feat.txt", "feature\n")
@@ -505,6 +525,12 @@ class ApplyTests(Fixture):
         p = self.cli("apply", "5-2", check=False)
         self.assertEqual(p.returncode, 2)
 
+    def test_already_removed_artifacts_free_zero_bytes(self):
+        missing = str(self.tmp / "gone" / "node_modules")
+        entry = dict(kind="artifacts", path=str(self.tmp / "gone"), paths=[missing], size=4096)
+        change = self.call(f"a.execute_measured({entry!r}, a.argparse.Namespace(dry_run=False))[1]")
+        self.assertEqual(change, 0)
+
     def test_artifacts_deleted(self):
         proj = self.dev / "old-site"
         (proj / "node_modules" / "a").mkdir(parents=True)
@@ -512,6 +538,7 @@ class ApplyTests(Fixture):
         for p in (proj / "node_modules", proj / "package.json", proj):
             os.utime(p, (OLD, OLD))
         item = self.find(self.scan(), "artifacts", "old-site")
+        self.assertEqual(item["size"], sum(item["path_sizes"].values()))
         self.cli("apply", str(item["id"]))
         self.assertFalse((proj / "node_modules").exists())
         self.assertTrue((proj / "package.json").exists())
