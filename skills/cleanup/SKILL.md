@@ -3,13 +3,15 @@ name: cleanup
 description: Organize generated development runs, archive completed runs to a NAS, reclaim disk space and prune branches left behind by AI coding agents - merged or abandoned git worktrees, merged branches, stale build artifacts (node_modules, .venv, target), old archives and backups, package caches, and agent logs and review-only session history. Use when the user runs /cleanup, says the disk is full, or asks to clean up worktrees, branches, or storage.
 license: MIT
 metadata:
-  version: "2.1.0"
+  version: "2.1.1"
   repository: https://github.com/akira69/agent-cleanup
 ---
 
 # Cleanup
 
 Python 3.9+ and git on macOS, Linux or WSL. gh (GitHub CLI) is optional and lets squash-merged branches be recognised by PR state.
+
+Use trusted repositories and absolute tool directories on PATH. Cleanup excludes relative and working-directory entries. The built-in Linux Vibe Kanban location requires user-owned directories without group or public write permission.
 
 Native Windows (experimental) uses CPython 3.13 and Git for Windows. Use `python`, semicolon-separated protection paths and a private mapped SMB or UNC folder. Confirm share identity and inherited permissions. Windows probes exclusive file and directory access at apply and move time instead of using lsof. Close editors and stop writers first. Keep files that require Windows metadata, ACLs or alternate streams.
 

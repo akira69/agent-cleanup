@@ -10,7 +10,6 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/akira69/agent-cleanup/actions/workflows/test.yml"><img src="https://github.com/akira69/agent-cleanup/actions/workflows/test.yml/badge.svg" alt="Tests"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/python-3.9%2B-3776AB.svg?logo=python&logoColor=white" alt="Python 3.9+">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20WSL%20%7C%20Windows-555.svg" alt="macOS, Linux, WSL and Windows">
@@ -19,6 +18,7 @@
 
 <p align="center">
   <a href="#install">Install</a> ·
+  <a href="#limit-a-scan-to-selected-clients">Select agents</a> ·
   <a href="#use">Use</a> ·
   <a href="#archive-generated-agent-runs">NAS archiving</a> ·
   <a href="#what-it-finds">What it finds</a> ·
@@ -28,8 +28,9 @@
 
 ---
 
-This fork of [luchasarie/agent-cleanup](https://github.com/luchasarie/agent-cleanup) adds a verified archive workflow for generated builds, traces and logs. Use it with an [Agent Skills](https://agentskills.io) client or from the command line.
+This fork of [luchasarie/agent-cleanup](https://github.com/luchasarie/agent-cleanup) supports macOS, Linux, WSL and native Windows (experimental). Run it from the command line or install the skill for one, several or all six supported clients.
 
+- **Review one agent at a time.** Use `scan --agent copilot --all` to include protected VS Code worktrees. Repeat `--agent` to combine clients. Omit it for a general cleanup scan.
 - **Free space after a merge.** Run `scan` to review worktrees, branches and caches, then `apply` to remove selected items.
 - **Keep older runs on a NAS.** Run [`archive`](#archive-generated-agent-runs) to preview completed runs. With `--move`, it copies eligible runs to a mounted volume, verifies them and removes the local copies.
 
@@ -46,30 +47,29 @@ This fork of [luchasarie/agent-cleanup](https://github.com/luchasarie/agent-clea
 
 ## Install
 
-With the [`skills`](https://github.com/vercel-labs/skills) installer, which sets it up for whichever agents you use:
+Choose the setup for your operating system. **Windows is optional.** macOS and Linux run the tool directly with Python and Git.
 
-```sh
-npx skills add akira69/agent-cleanup
-```
+| Platform | Setup | Command |
+|---|---|---|
+| macOS | Python 3.9+ and Git | `python3` |
+| Linux | Python 3.9+ and Git | `python3` |
+| WSL | Python 3.9+ and Git inside the Linux distribution | `python3` |
+| [Native Windows](#native-windows-experimental) (experimental) | Tested with CPython 3.13 and Git for Windows | `python` |
 
-Or copy `skills/cleanup` into your agent's skills folder:
+The optional [GitHub CLI](https://cli.github.com) lets cleanup check pull request status. Without it, cleanup uses local Git history and content comparisons.
 
-| Agent | User-level folder |
-|---|---|
-| Claude Code | `~/.claude/skills/cleanup` |
-| Codex, Cursor, Gemini CLI, OpenCode | `~/.agents/skills/cleanup` |
-| GitHub Copilot | `~/.copilot/skills/cleanup` |
+Clone the repository for the [standalone CLI](#without-an-agent) or the built-in skill installer.
 
 ```sh
 git clone https://github.com/akira69/agent-cleanup
-cp -r agent-cleanup/skills/cleanup ~/.claude/skills/     # or ~/.agents/skills/
+cd agent-cleanup
 ```
 
-Requirements: Python 3.9+ and git, on macOS, Linux or WSL. The [GitHub CLI](https://cli.github.com) (`gh`) is optional. With it, branches that were squash-merged on GitHub show up as merged by their PR state. Without it, a content check still catches most of them.
+If you already use the [`skills` installer](https://github.com/vercel-labs/skills), you can install directly with `npx skills add akira69/agent-cleanup`.
 
 ### Choose a client
 
-No client is required to run `python skills/cleanup/scripts/agent_cleanup.py scan` from this checkout. To install the skill, run **one** command from a trusted checkout. Use `python3` on macOS and Linux.
+To install the skill, run **one** command from the trusted checkout. Substitute `python3` for `python` on macOS, Linux and WSL.
 
 | Installation | Command | Destination |
 |---|---|---|
@@ -93,7 +93,16 @@ When Codex and Copilot are selected together, Windows gets two copies without re
 
 ### Native Windows (experimental)
 
-Use CPython 3.13 and Git for Windows. Probe a checkout from PowerShell with `python skills/cleanup/scripts/agent_cleanup.py scan --root "$HOME\Code" --all`. Close editors and stop builds before applying. Exclusive access probes cannot detect unsaved buffers or prevent later writes. Missing worktrees, junctions and inaccessible targets are retained. Use semicolons between protection paths. The Windows Recycle Bin is outside the scan.
+From PowerShell in the cloned repository, adjust the project folder and review the scan before previewing any removals.
+
+```powershell
+$scriptPath = ".\skills\cleanup\scripts\agent_cleanup.py"
+python $scriptPath scan --root "$HOME\Code" --only git --all
+$plan = Read-Host "Plan ID from the reviewed scan"
+python $scriptPath apply --plan $plan --recommended --dry-run
+```
+
+Close editors and stop builds before applying. Exclusive access probes cannot detect unsaved buffers or prevent later writes. Missing worktrees, junctions and inaccessible targets are retained. Use semicolons between protection paths. The Windows Recycle Bin is outside the scan.
 
 For `archive`, use a dedicated private folder on an existing mapped SMB drive or UNC share. Check its identity and inherited access permissions before using `--move`. Use only disposable generated files. Tar does not preserve Windows ACLs or alternate data streams. The optional Windows integration test uses `AGENT_CLEANUP_TEST_SHARE` to create and remove a unique fixture folder.
 
@@ -143,19 +152,16 @@ In your agent, type `/cleanup`, or ask something like *"my disk is full, clean u
 
 ### Without an agent
 
-Each scan prints a plan ID (`plan_id` in JSON). Version 2 requires that ID for every apply, including a dry run. Copy it from the exact scan you reviewed. Codex and Copilot can save separate plans at the same time. Plans expire after 24 hours. Rescan after an upgrade or a change of operating system.
+Run these commands from the cloned repository on macOS, Linux or WSL. For PowerShell, see [Native Windows](#native-windows-experimental). Each scan prints a plan ID (`plan_id` in JSON). Every apply requires that ID, including a dry run. Plans expire after 24 hours. Rescan after an upgrade or a change of operating system.
 
 ```sh
-S=~/.claude/skills/cleanup/scripts/agent_cleanup.py
-
-python3 $S scan                          # this repo + agent folders + caches + logs
-python3 $S scan --root ~/code --fetch    # every repo and project under ~/code
-python3 $S scan --only git --remote      # just worktrees and branches, including merged ones on origin
-PLAN=REVIEWED_PLAN_ID                    # replace with the ID from your chosen scan
+S=skills/cleanup/scripts/agent_cleanup.py
+python3 "$S" scan --root "$HOME/code" --only git --all
+PLAN=REVIEWED_PLAN_ID                    # replace with the ID from this scan
 python3 "$S" apply --plan "$PLAN" --recommended --dry-run
-python3 "$S" apply --plan "$PLAN" 1-9 12
-python3 "$S" apply --plan "$PLAN" --remote 14
 ```
+
+To remove only the items you reviewed, replace `--recommended --dry-run` with their IDs, for example `apply --plan "$PLAN" 3 5`. To preview those same IDs first, add `--dry-run`. Deleting remote branches requires `--remote` on both the scan and the apply command.
 
 | Option | Default | |
 |---|---|---|
@@ -244,7 +250,7 @@ Each row shows the size of that item on its own. The total counts overlapping pa
 | Kind | What | Class |
 |---|---|---|
 | `worktree` | Worktrees whose branch was merged (by PR, or because merging it changes nothing on the base branch, which catches squash and rebase merges) | REMOVE |
-| `worktree` | Registered worktrees whose directory was deleted (`/tmp/...`, an old agent run). Only unregistered; the branch is classified on its own. | REMOVE |
+| `worktree` | Missing worktrees on an available drive on macOS, Linux or WSL. Cleanup removes the registration and evaluates the branch separately. Windows retains missing worktrees. | REMOVE / SKIP |
 | `worktree` | Worktrees with uncommitted files, ignored files that aren't build output (`.env`, local data), unmerged commits, or a closed PR | NEEDS-DECISION |
 | `branch` | Local branches with no worktree, classified the same way | REMOVE / NEEDS-DECISION |
 | `remote-branch` | `origin` branches whose local copy is merged and whose remote tip is merged too (only with `--remote`) | REMOVE |
@@ -270,7 +276,7 @@ Left alone: open PRs, anything touched in the last `--stale-days`, branches crea
 | OpenCode | | `~/.local/share/opencode/snapshot`, `log` | none; `"snapshot": false` turns snapshots off |
 | Cursor | `~/.cursor/worktrees`¹ | | `cursor.worktreeMaxCount` |
 | Conductor | `~/conductor/workspaces`¹ | | |
-| Vibe Kanban | `/var/tmp/vibe-kanban/worktrees` | | cleans orphans on startup |
+| Vibe Kanban | `/var/tmp/vibe-kanban/worktrees` on Linux when both directories pass the ownership checks below | | cleans orphans on startup |
 
 ¹ Not stated in the tool's docs; a missing folder is skipped. If your agent keeps worktrees somewhere else, pass `--agent-root` or [open an issue](https://github.com/akira69/agent-cleanup/issues).
 
@@ -279,6 +285,10 @@ Worktrees in any other folder are found through their repository. A scan with `-
 ## Safety
 
 These rules cover `scan` and `apply`. The [archive workflow](#archive-generated-agent-runs) records a separate receipt for each transfer.
+
+Run cleanup from a trusted environment. It searches absolute directories on `PATH` for known tools and passes their absolute paths to subprocesses. Empty, relative and working-directory entries are excluded. This applies to Git and archive checks as well as cache commands. Keep the remaining directories and repositories trusted. If Git or `lsof` cannot be found, fix `PATH` before retrying.
+
+The built-in Vibe Kanban location is a shared Linux path. Cleanup only discovers it automatically if `vibe-kanban` and `worktrees` are real directories owned by the current user and neither permits group or public writes. It checks them again before applying a plan to paths there.
 
 - **`scan` doesn't change your files.** It runs git with optional locks off, so it doesn't refresh the index. The merge check may leave a few loose objects that `git gc` removes later. `--fetch` updates remote-tracking refs.
 - **Deletion takes a pick.** `apply --recommended` takes REMOVE items only. NEEDS-DECISION items need their id. KEEP-ACTIVE and SKIP items are refused even by id. Remote branches need `--remote` on both scan and apply.
@@ -322,11 +332,16 @@ Only when you pass `--remote` to both `scan` and `apply`, and only branches whos
 
 ## Development
 
+Run the checks locally from the repository root. Use `python` on Windows. Ruff is a development dependency only.
+
 ```sh
+ruff check --config skills/ruff.toml skills scripts
 python3 -m unittest discover -s tests -v
 ```
 
-Tests create disposable Git repositories and VS Code metadata databases. Ubuntu, macOS and Windows run full test discovery with platform-specific skips. The macOS jobs also mount a temporary disk image to exercise archive moves. Runs containing Mac resource forks are retained. Use a metadata-preserving backup for other extended attributes or ACLs.
+To inspect the two line-specific security exceptions, add `--ignore-noqa --select S` to the Ruff command. They cover the checked Vibe Kanban path and the validated subprocess call.
+
+Tests create disposable Git repositories and VS Code metadata databases. Platform-specific tests skip where unavailable. The [optional workflow](.github/workflows/test.yml) defines Ubuntu, macOS and Windows jobs. Its macOS jobs also mount a temporary disk image to exercise archive moves. Runs containing Mac resource forks are retained. Use a metadata-preserving backup for other extended attributes or ACLs.
 
 PRs that add an agent's worktree or log location are welcome. Please include a link to where the agent documents it.
 

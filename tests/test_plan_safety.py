@@ -130,7 +130,7 @@ class PlanTests(Fixture):
     def test_cache_lookup_failure_and_docker_server_switch(self):
         failed = Namespace(returncode=1, stdout="")
         report = Namespace(returncode=0, stdout="Build Cache\t1GB")
-        with patch.object(cleanup.shutil, "which", return_value=str(self.tmp / "tool")), \
+        with patch.object(cleanup.run_archive, "tool_path", return_value=str(self.tmp / "tool")), \
                 patch.object(cleanup, "run", side_effect=[failed, Namespace(returncode=0, stdout="A"), report,
                                                          Namespace(returncode=0, stdout="B"), report]), \
                 patch.object(cleanup, "protected_paths", return_value=set()), \

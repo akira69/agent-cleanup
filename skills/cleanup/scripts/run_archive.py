@@ -12,6 +12,53 @@ import time
 import uuid
 from pathlib import Path
 
+TOOLS = {"git", "gh", "du", "lsof", "docker", "npm", "pnpm", "yarn", "bun", "pip3", "uv", "go", "brew"}
+
+
+def search_path(cwd=None):
+    """Never search a relative directory, the current directory or the child's working directory."""
+    excluded = {Path.cwd()}
+    if cwd:
+        excluded.add(Path(os.path.abspath(cwd)))
+    absolute = (os.path.normpath(p) for p in os.get_exec_path() if os.path.isabs(p))
+    return os.pathsep.join(p for p in absolute if Path(p) not in excluded)
+
+
+def tool_path(name, search):
+    if name not in TOOLS or not search:
+        return None
+    if os.name == "nt":
+        name += ".cmd" if name in {"npm", "pnpm", "yarn"} else ".exe"
+    found = shutil.which(name, path=search)
+    # Some Windows versions implicitly search the current directory even with an explicit PATH.
+    if (found and os.path.isabs(found) and os.path.basename(found) == name
+            and os.path.dirname(found) in search.split(os.pathsep)):
+        return found
+    return None
+
+
+def run_tool(args, *, cwd=None, timeout=120, check=False, text=False):
+    """Launch a known tool. An absolute cache command must still match the discovered program."""
+    program = args[0]
+    working = args[2] if args[:2] == ["git", "-C"] else cwd
+    search = search_path(working)
+    name = os.path.basename(program)
+    if os.name == "nt":
+        name = os.path.splitext(name)[0]
+    executable = tool_path(name, search)
+    if not executable or program not in (name, executable):
+        raise FileNotFoundError(f"Cannot locate approved tool: {program}")
+    # Reject aliases too, without probing every PATH entry on each Git call.
+    directory = Path(executable).resolve(strict=True).parent
+    if directory == Path.cwd().resolve() or (working and directory == Path(working).resolve()):
+        raise PermissionError(f"Refusing tool from working directory: {executable}")
+    # Ruff cannot infer the allowlist and absolute path check above. Arguments stay separate.
+    return subprocess.run(  # noqa: S603
+        [executable, *args[1:]], cwd=cwd, env={**os.environ, "PATH": search}, shell=False,
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, check=check,
+        encoding="utf-8" if text else None, errors="replace" if text else None,
+    )
+
 
 def reparse(path):
     try:
@@ -111,8 +158,7 @@ def inspect_subset(root, paths, pins, watch=None):
         return True
 
     if any((parent / ".git").exists() for parent in (root, *root.parents)):
-        tracked = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--", "."],
-                                 capture_output=True, check=True, timeout=60)
+        tracked = run_tool(["git", "-C", str(root), "ls-files", "-z", "--", "."], check=True, timeout=60)
         for name in tracked.stdout.split(b"\0"):
             if name:
                 pinned.add(root / os.fsdecode(name).split("/")[0])
@@ -175,8 +221,7 @@ def idle(run):
     # An inaccessible process table must never be interpreted as an idle run.
     if os.name == "nt":
         return windows_idle(run, archiving=True)
-    result = subprocess.run(["lsof", "-nP", "-Fn", "+D", str(run)],
-                            capture_output=True, timeout=120, check=False)
+    result = run_tool(["lsof", "-nP", "-Fn", "+D", str(run)])
     return result.returncode == 1 and not result.stdout and not result.stderr
 
 

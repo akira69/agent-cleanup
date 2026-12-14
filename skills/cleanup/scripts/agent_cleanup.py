@@ -46,7 +46,7 @@ import run_archive
 if os.name == "nt":
     from run_archive import reparse, windows_idle
 
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 HOME = Path.home()
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local" / "state") / "agent-cleanup"
 LOG_FILE = STATE_DIR / "history.jsonl"
@@ -66,7 +66,7 @@ AGENT_WORKTREE_ROOTS = {
     "codex": "$CODEX_HOME/worktrees",
     "cursor": "~/.cursor/worktrees",
     "conductor": "~/conductor/workspaces",
-    "vibe-kanban": "/var/tmp/vibe-kanban/worktrees",
+    "vibe-kanban": "/var/tmp/vibe-kanban/worktrees",  # noqa: S108 - existing Linux location, checked by safe_vibe_root
 }
 AGENT_LABELS = {
     "codex": {"Codex"}, "claude": {"Claude Code"}, "gemini": {"Gemini CLI"}, "opencode": {"OpenCode"},
@@ -146,9 +146,7 @@ def expand(p: str) -> Path:
 
 def run(args, cwd=None, timeout=120):
     try:
-        return subprocess.run(args, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=timeout, check=False,
-                              stdin=subprocess.DEVNULL)
+        return run_archive.run_tool(args, cwd=cwd, timeout=timeout, text=True)
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -371,7 +369,7 @@ def default_base(repo) -> str:
 
 def pr_states(repo, base) -> dict:
     """branch -> (state, number, headOid). A PR merged into another branch doesn't count as merged."""
-    if not shutil.which("gh") or os.environ.get("AGENT_CLEANUP_NO_GH"):
+    if os.environ.get("AGENT_CLEANUP_NO_GH"):
         return {}
     p = run(["gh", "pr", "list", "--state", "all", "--limit", "1000",
              "--json", "headRefName,state,number,headRefOid,baseRefName"], cwd=repo, timeout=60)
@@ -436,9 +434,9 @@ def worktree_state(path):
     dirty, kept, state = 0, [], hashlib.sha256()
     try:
         # NUL delimiters preserve arbitrary names. Disabling renames gives one path per record.
-        status = subprocess.run(["git", "-C", path, "status", "--porcelain=v2", "-z", "--no-renames",
-                                 "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"],
-                                capture_output=True, stdin=subprocess.DEVNULL, check=True, timeout=120)
+        status = run_archive.run_tool(["git", "-C", path, "status", "--porcelain=v2", "-z", "--no-renames",
+                                       "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"],
+                                      check=True)
         # Git can warn about unreadable directories and still exit successfully.
         if status.stderr or (status.stdout and not status.stdout.endswith(b"\0")):
             raise ValueError
@@ -922,16 +920,16 @@ def artifact_items(project: Path, is_git: bool, opts, cwds):
 
 def cache_items(only=None):
     out = []
+    search = run_archive.search_path(HOME)
     for name, locator, fallback, prune, note in CACHES:
         if only and only != name:
             continue
         cmd = []
         if prune:
-            suffix = ".cmd" if os.name == "nt" and name in {"npm", "pnpm", "yarn"} else ""
-            executable = shutil.which(prune[0] + suffix)
+            executable = run_archive.tool_path(prune[0], search)
             if not executable:
                 continue
-            cmd = [os.path.abspath(executable), *prune[1:]]
+            cmd = [executable, *prune[1:]]
         if locator:
             p = run([cmd[0], *locator[1:]], cwd=str(HOME), timeout=30)
             if not p or p.returncode or not p.stdout.strip():
@@ -947,8 +945,7 @@ def cache_items(only=None):
         out.append(item("cache", "REMOVE", path,
                         f"{name} cache; `{how}`" + (f" ({note})" if note else ""),
                         name=name, command=cmd))
-    if only in (None, "docker") and (docker := shutil.which("docker")):
-        docker = os.path.abspath(docker)
+    if only in (None, "docker") and (docker := run_archive.tool_path("docker", search)):
         server = run([docker, "info", "--format", "{{.ID}}"], cwd=str(HOME), timeout=20)
         if not server or server.returncode or not server.stdout.strip():
             return out
@@ -1318,14 +1315,37 @@ def trash_items(opts):
 
 # ---------------------------------------------------------------- scan
 
+def safe_vibe_root(root):
+    """Only auto-discover existing, user-owned directories under Linux's shared temp area."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        for directory in (root.parent, root):
+            info = directory.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def default_roots(selected):
+    for name, folder in AGENT_WORKTREE_ROOTS.items():
+        if selected and name not in selected:
+            continue
+        root = expand(folder)
+        if name != "vibe-kanban" or safe_vibe_root(root):
+            yield root
+
+
 def in_agent_scope(path, repo, selected, sessions):
     """Match registered checkouts by verified session or configured storage location."""
     if path in sessions:
         return "copilot" in selected
     if "claude" in selected and repo / ".claude/worktrees" in path.parents:
         return True
-    return any(expand(folder).resolve() in path.parents
-               for name, folder in AGENT_WORKTREE_ROOTS.items() if name in selected)
+    return any(root.resolve() in path.parents for root in default_roots(selected))
 
 
 def scan(opts):
@@ -1343,9 +1363,8 @@ def scan(opts):
     def scope(path, repo):
         return in_agent_scope(path, repo, selected, sessions)
 
-    defaults = [folder for name, folder in AGENT_WORKTREE_ROOTS.items() if not selected or name in selected]
-    agent_roots = [expand(p) for p in defaults + opts.agent_root
-                   + [p for p in os.environ.get("AGENT_CLEANUP_WORKTREE_ROOTS", "").split(os.pathsep) if p]]
+    extra = os.environ.get("AGENT_CLEANUP_WORKTREE_ROOTS", "").split(os.pathsep)
+    agent_roots = [*default_roots(selected), *(expand(p) for p in opts.agent_root + extra if p)]
     for folder in agent_roots + [expand(r) for r in opts.root + opts.repo]:
         if folder.exists():
             run_archive.check_windows_path(folder)
@@ -1530,6 +1549,11 @@ def recheck(entry, opts):
     """Rebuild only the reviewed target after slow size and lock checks."""
     kind = entry["kind"]
     path = Path(entry["path"]) if entry["path"] else None
+    if sys.platform.startswith("linux"):
+        vibe = Path(AGENT_WORKTREE_ROOTS["vibe-kanban"])
+        for target in (path, Path(entry["repo"]) if entry.get("repo") else None):
+            if target and (target == vibe or vibe in target.parents) and not safe_vibe_root(vibe):
+                return None
     cwds = process_cwds()
     rows = []
     repo = None
@@ -1854,7 +1878,7 @@ def main(argv=None):
             opts.repo = [here]
     if opts.cmd == "apply" and bool(opts.ids) == opts.recommended:
         ap.error("choose either item ids or --recommended")
-    if not shutil.which("git"):
+    if not run_archive.tool_path("git", run_archive.search_path()):
         ap.error("git is required")
     try:
         return opts.func(opts)
