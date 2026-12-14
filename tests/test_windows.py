@@ -69,11 +69,21 @@ class WindowsTest(unittest.TestCase):
         cli = [sys.executable, str(SCRIPTS / "agent_cleanup.py")]
         scan = subprocess.run([*cli, "scan", "--only", "archives", "--root", str(self.project),
                                "--min-size", "0", "--json"], env=env, capture_output=True, check=True)
-        item, = json.loads(scan.stdout)["items"]
+        plan = json.loads(scan.stdout)
+        item, = plan["items"]
         self.assertEqual(item["path"], str(target))
-        apply = [*cli, "apply", str(item["id"])]
+        apply = [*cli, "apply", "--plan", plan["plan_id"], str(item["id"])]
         with target.open("rb"):
+            self.assertEqual(subprocess.run([*apply, "--dry-run"], env=env, check=False).returncode, 1)
             self.assertEqual(subprocess.run(apply, env=env, check=False).returncode, 1)
         self.assertTrue(target.exists())
         subprocess.run(apply, env=env, check=True)
         self.assertFalse(target.exists())
+
+    def test_refuse_root_junction(self):
+        import _winapi
+
+        link = self.root / "junction"
+        _winapi.CreateJunction(str(self.project), str(link))
+        with self.assertRaisesRegex(SystemExit, "2"):
+            cleanup.main(["scan", "--root", str(link), "--only", "archives"])

@@ -3,9 +3,9 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import tempfile
+from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1] / "skills/cleanup"
 FILES = ("SKILL.md", "scripts/run_archive.py", "scripts/agent_cleanup.py")

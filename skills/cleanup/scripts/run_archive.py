@@ -20,6 +20,15 @@ def reparse(path):
         return True
 
 
+def check_windows_path(path):
+    """Check the spelling supplied by the caller before resolve() hides junctions."""
+    if os.name == "nt":
+        path = Path(path).absolute()
+        for part in (*reversed(path.parents), path):
+            if reparse(part):
+                raise ValueError(f"Refusing Windows reparse point or inaccessible path: {part}")
+
+
 if os.name == "nt":
     import ctypes
     from ctypes import wintypes
@@ -78,22 +87,41 @@ def digest(path):
     return result.hexdigest()
 
 
-def inspect_runs(root):
+def stamp(info):
+    return info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_size
+
+
+def inspect_runs(root, pins=(), watch=None):
     """Inventory one effort. Links pin their owner and any referenced sibling."""
+    return inspect_subset(root, sorted(root.iterdir()), pins, watch)
+
+
+def inspect_subset(root, paths, pins, watch=None):
     device = root.stat().st_dev
     runs = {}
-    pinned = set()
+    pinned = set(pins)
+
+    def pin_link(path):
+        if not (path.is_symlink() or (os.name == "nt" and reparse(path))):
+            return False
+        target = path.resolve()
+        pinned.add(target)
+        if watch is not None:
+            watch[path] = target
+        return True
+
     if any((parent / ".git").exists() for parent in (root, *root.parents)):
         tracked = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--", "."],
                                  capture_output=True, check=True, timeout=60)
         for name in tracked.stdout.split(b"\0"):
             if name:
                 pinned.add(root / os.fsdecode(name).split("/")[0])
-    for run in sorted(root.iterdir()):
-        if run.is_symlink() or (os.name == "nt" and reparse(run)):
-            pinned.add(run.resolve())
+    for run in paths:
+        if pin_link(run):
             continue
         if not run.is_dir() or run.is_mount():
+            if watch is not None:
+                watch[run] = stamp(run.lstat())
             continue
         entries = {}
         stack = [run]
@@ -105,14 +133,15 @@ def inspect_runs(root):
                 continue
             if path.name in {".keep", ".active"} or path.suffix.lower() in {".app", ".photoslibrary"}:
                 pinned.add(run)
-            if path.is_symlink() or (os.name == "nt" and reparse(path)):
+            if pin_link(path):
                 pinned.add(run)
-                pinned.add(path.resolve())
                 continue
             if info.st_dev != device:
                 pinned.add(run)
                 continue
             if stat.S_ISDIR(info.st_mode):
+                if watch is not None:
+                    watch[path] = stamp(info)
                 stack.extend(path.iterdir())
             elif not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
                 pinned.add(run)
@@ -124,19 +153,21 @@ def inspect_runs(root):
                         pinned.add(run)
                 except FileNotFoundError:
                     pass
-            entries[path] = (info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_size)
+            entries[path] = stamp(info)
         ready = run / ".archive-ready"
         if ready in entries and ready.is_file() and ready.stat().st_size == 0 and not run.name.startswith("."):
             runs[run] = entries
     return {run: entries for run, entries in runs.items()
-            if not any(run == target or run in target.parents for target in pinned)}
+            if not any(run == target or run in target.parents or target in run.parents for target in pinned)}
 
 
-def candidates(root, days, keep):
-    runs = inspect_runs(root)
+def candidates(root, days, keep, pins=(), *, watch=None, retained=None):
+    runs = inspect_runs(root, pins, watch)
     newest = {run: max(entry[0] for entry in entries.values()) for run, entries in runs.items()}
     cutoff = time.time_ns() - days * 86400 * 10**9
     ordered = sorted(runs, key=newest.get, reverse=True)
+    if retained is not None:
+        retained.update((run, runs[run]) for run in ordered[:keep])
     return {run: runs[run] for run in ordered[keep:] if newest[run] < cutoff}
 
 
@@ -194,7 +225,7 @@ def store(run, entries, destination, identity):
             json.dump(receipt, stream, indent=2)
         if json.loads(manifest.read_text()) != receipt:
             raise ValueError(f"Unreadable receipt at {manifest}")
-        return remote
+        return remote, expected
 
 
 def remove_verified(entries):
@@ -203,19 +234,24 @@ def remove_verified(entries):
         info = path.lstat()
         if stat.S_ISDIR(info.st_mode):
             path.rmdir()
-        elif entries[path] == (info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_size):
+        elif entries[path] == stamp(info):
             path.unlink()
         else:
             raise ValueError(f"Source changed during cleanup at {path}")
 
 
-def command(opts):
+def command(opts, protected_paths=None):
+    if protected_paths is None:
+        from agent_cleanup import protected_paths
+
     try:
+        check_windows_path(opts.runs)
         root = opts.runs.resolve(strict=True)
-        if (opts.days < 7 or opts.keep < 2 or opts.runs.is_symlink() or root.is_mount()
-                or (os.name == "nt" and reparse(opts.runs))):
+        if opts.days < 7 or opts.keep < 2 or opts.runs.is_symlink() or root.is_mount():
             raise ValueError("Use a real run directory and retain at least seven days and two eligible runs")
-        plan = candidates(root, opts.days, opts.keep)
+        watch, retained = ({}, {}) if opts.move else (None, None)
+        siblings = set(root.iterdir()) if opts.move else None
+        plan = candidates(root, opts.days, opts.keep, protected_paths(opts), watch=watch, retained=retained)
         if not opts.move:
             for run in plan:
                 print("CANDIDATE", run)
@@ -225,21 +261,39 @@ def command(opts):
         identity = volume(destination)
         if destination == root or root in destination.parents or root.stat().st_dev == identity[1]:
             raise ValueError("Choose a separate archive volume")
+
+        def unchanged(run, entries):
+            check_windows_path(opts.runs)
+            if not idle(run):
+                return False
+            expected = {run: entries, **retained}
+            return inspect_subset(root, expected, protected_paths(opts)) == expected
+
         for run, entries in plan.items():
-            if not idle(run) or candidates(root, opts.days, opts.keep).get(run) != entries:
+            if not unchanged(run, entries):
                 print("SKIP", run)
                 continue
-            remote = store(run, entries, destination, identity)
+            remote, expected = store(run, entries, destination, identity)
             print("VERIFIED", remote)
-            receipt = json.loads((remote.parent / "receipt.json").read_text())
-            if (receipt != {"source": str(run), "archive": str(remote), "sha256": digest(remote)}
-                    or volume(destination) != identity):
+            published = stamp(remote.lstat())
+            if digest(remote) != expected or volume(destination) != identity:
                 raise ValueError("Archive or receipt changed before removal")
-            if (volume(destination) != identity or not remote.is_file() or not idle(run)
-                    or candidates(root, opts.days, opts.keep).get(run) != entries):
+            # Adding a sibling link changes its containing directory. Existing links
+            # can also be redirected through an intermediate target outside this tree.
+            if (not unchanged(run, entries) or siblings != set(root.iterdir())
+                    or any((p.resolve() if isinstance(old, Path) else stamp(p.lstat())) != old
+                           for p, old in watch.items())
+                    or volume(destination) != identity):
                 print("RETAINED", run)
                 continue
+            receipt = json.loads((remote.parent / "receipt.json").read_text())
+            if (receipt != {"source": str(run), "archive": str(remote), "sha256": expected}
+                    or stamp(remote.lstat()) != published or not stat.S_ISREG(remote.lstat().st_mode)):
+                raise ValueError("Archive or receipt changed before removal")
             remove_verified(entries)
+            siblings.remove(run)
+            for path in entries:
+                watch.pop(path, None)
             print("MOVED", run)
         return 0
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, tarfile.TarError) as error:

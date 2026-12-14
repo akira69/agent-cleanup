@@ -1,19 +1,20 @@
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 
+@unittest.skipIf(os.name == "nt", "shared installer is POSIX-only")
 class InstallTest(unittest.TestCase):
     def test_install_update_conflicts_and_rollback(self):
         with tempfile.TemporaryDirectory() as home:
-            env = dict(os.environ, HOME=home, CODEX_HOME="")
+            env = dict(os.environ, HOME=home, USERPROFILE=home, CODEX_HOME="")
             script = Path(__file__).resolve().parents[1] / "scripts/install_shared.py"
 
             def install(*args):
-                return subprocess.run([sys.executable, str(script), *args], env=env, capture_output=True)
+                return subprocess.run([sys.executable, str(script), *args], env=env, capture_output=True, check=False)
 
             link = Path(home) / ".copilot/skills/cleanup"
             source = Path(home) / ".codex/skills/cleanup/SKILL.md"

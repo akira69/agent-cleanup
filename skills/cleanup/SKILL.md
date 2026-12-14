@@ -3,7 +3,7 @@ name: cleanup
 description: Organize generated development runs, archive completed runs to a NAS, reclaim disk space and prune branches left behind by AI coding agents - merged or abandoned git worktrees, merged branches, stale build artifacts (node_modules, .venv, target), old archives and backups, package caches, and agent logs and review-only session history. Use when the user runs /cleanup, says the disk is full, or asks to clean up worktrees, branches, or storage.
 license: MIT
 metadata:
-  version: "1.1.0"
+  version: "2.0.0"
   repository: https://github.com/akira69/agent-cleanup
 ---
 
@@ -19,7 +19,7 @@ Free disk space and prune branches with one scan, one confirmation, and one appl
 
 From the trusted repository root, run `python3 scripts/install_shared.py` for setup and after pulling updates. It links Copilot to the maintained Codex installation. Preserve conflicting customizations and reconcile manually. Verify `/cleanup` in a fresh VS Code chat. Use `--unlink` with the installer to remove only its Copilot link. Restore a backed-up installation and matching hash record to undo a shared update.
 
-Treat Codex and Copilot as sharing the same files and last plan. Use Git registration to find worktrees, including sibling `<repo>.worktrees` folders. Never infer ownership from a name. Check both agents for active work. Recent local single-folder VS Code chat activity can be detected, but remote, idle, multi-root and unsaved work can be missed. Use `.keep` or local `AGENT_CLEANUP_PROTECT` paths for uncertain cases. Skip anything of uncertain ownership. Session history is review-only. Use `scan --only agents --all --min-size 0` to inspect sizes. For preview-only requests omit `--fetch`, use a temporary XDG_STATE_HOME and stop after the scan. Reconfirm if another scan replaced a plan.
+Codex and Copilot share files. Keep each scan's plan ID with its numbered items. Use Git registration to find worktrees, including sibling `<repo>.worktrees` folders. Never infer ownership from a name. Check both agents for active work. Recent local single-folder VS Code chat activity can be detected, but remote, idle, multi-root and unsaved work can be missed. Use `.keep` or local `AGENT_CLEANUP_PROTECT` paths for uncertain cases. Skip anything of uncertain ownership. Session history is review-only. Use `scan --only agents --all --min-size 0` to inspect sizes. For preview-only requests omit `--fetch`, use a temporary XDG_STATE_HOME and stop after the scan. If session metadata is unreadable, resolve the error before rescanning.
 
 On macOS, Windows and Linux, use `scan --only git --all` to review VS Code Copilot ownership. The scanner checks local `agentSessionData` metadata against Git registration. Keep active and uncertain sessions protected. An archived session alone never authorizes deletion. Rescan after upgrading or switching platforms.
 
@@ -73,10 +73,10 @@ Done when the user has answered.
 
 ## 4. Apply
 
-Pass exactly the ids the user picked:
+Use the plan ID from the reviewed scan (`plan_id` in JSON) and exactly the item IDs the user picked. A changed or expired plan requires a new scan and confirmation.
 
 ```
-python3 <skill-dir>/scripts/agent_cleanup.py apply 1 2 5 9-14
+python3 <skill-dir>/scripts/agent_cleanup.py apply --plan PLAN_ID 1 2 5 9-14
 ```
 
 Add `--remote` only when the picked ids include remote branches the user approved in their own question. `apply --recommended` takes every REMOVE item; use it only when the user approved all of them and nothing else.

@@ -55,14 +55,73 @@ class VSCodeTests(Fixture):
         self.assertEqual(row["session_state"], "active")
         self.assertEqual(row["class"], "SKIP")
 
-    def test_unknown_state_and_bad_database_in_custom_profile(self):
+    def test_unknown_state_and_unrelated_database_in_custom_profile(self):
         self.code = self.tmp / "custom profile"
         self.env["AGENT_CLEANUP_VSCODE_USER"] = str(self.code / "User")
-        self.session("damaged").write_bytes(b"invalid database")
+        with closing(sqlite3.connect(self.session("other"))) as db:
+            db.execute("ALTER TABLE session_metadata RENAME TO other")
         self.session("unknown", **self.metadata)
         row = self.worktree_row()
         self.assertEqual(row["session_state"], "unknown")
         self.assertEqual(row["class"], "SKIP")
+
+    def test_corrupt_session_blocks_scan_and_apply(self):
+        row = self.worktree_row()
+        path = self.session("damaged")
+        for content in (b"invalid database", b""):
+            path.write_bytes(content)
+            for args in (("scan", "--only", "artifacts"), ("apply", str(row["id"]), "--force")):
+                with self.subTest(content=content, command=args[0]):
+                    result = self.cli(*args, check=False)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(str(path), result.stderr + result.stdout)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertTrue(self.wt.exists())
+
+    def test_unreadable_recent_workspace_mapping_blocks_apply(self):
+        self.age(self.wt)
+        row = self.find(self.scan(), "worktree", str(self.wt))
+        self.assertEqual(row["class"], "REMOVE")
+        workspace = self.code / "User/workspaceStorage/id"
+        (workspace / "chatSessions").mkdir(parents=True)
+        (workspace / "workspace.json").write_text("{")
+        result = self.cli("apply", str(row["id"]))
+        self.assertIn("workspace.json", result.stdout)
+        self.assertTrue(self.wt.exists())
+
+    def test_exclusive_session_lock_blocks_apply(self):
+        row = self.worktree_row()
+        path = self.session("locked")
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("BEGIN EXCLUSIVE")
+            result = self.cli("apply", str(row["id"]), "--force", check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(str(path), result.stderr + result.stdout)
+            self.assertTrue(self.wt.exists())
+
+    def test_lost_session_blocks_worktree_contents(self):
+        path = self.session("done", **self.metadata, isArchived="true")
+        (self.repo / ".git/info/exclude").write_text("node_modules/\ndist/\n")
+        nested = self.wt / "src"
+        nested.mkdir()
+        targets = {"artifacts": "node_modules", "build-output": "dist",
+                   "backup": "project-backup", "archive": "bundle.zip"}
+        for kind, name in targets.items():
+            target = nested / name
+            if kind == "archive":
+                target.touch()
+            else:
+                target.mkdir()
+        items = self.scan("--only", "artifacts,archives", "--stale-days", "0", "--depth", "4")
+        rows = [self.find(items, kind, str(self.wt)) for kind in targets]
+        for row in rows:
+            self.assertEqual(row["session_state"], "archived")
+            self.assertNotEqual(row["class"], "SKIP")
+        path.unlink()
+        result = self.cli("apply", *(str(row["id"]) for row in rows), "--force")
+        self.assertIn("skipped", result.stdout)
+        for name in targets.values():
+            self.assertTrue((nested / name).exists())
 
     def test_active_session_blocks_artifacts_even_without_git_scan(self):
         (self.repo / ".git/info/exclude").write_text("node_modules/\n")
@@ -92,11 +151,13 @@ class VSCodeTests(Fixture):
 
     def test_recheck_archived_worktree_after_reactivation_or_lost_metadata(self):
         path = self.session("done", **self.metadata, isArchived="1")
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
         row = self.worktree_row()
+        self.assertEqual(list(path.parent.iterdir()), [path])
         self.assertEqual(row["session_state"], "archived")
         self.assertEqual(row["class"], "REMOVE")
         with closing(sqlite3.connect(path)) as db:
-            db.execute("PRAGMA journal_mode=WAL")
             db.execute("UPDATE session_metadata SET value='' WHERE key='isArchived'")
             db.commit()
             self.assertIn("skipped", self.cli("apply", str(row["id"]), "--force").stdout)

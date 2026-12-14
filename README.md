@@ -96,7 +96,7 @@ The installer maintains `SKILL.md` and both Python scripts in `$CODEX_HOME/skill
 
 An identical installation can be adopted. The installer records file hashes beside the skill in `.cleanup-install.json`. It stops if a managed file differs from both the recorded and incoming versions, or if the Copilot path belongs to another installation. Back up and reconcile those files before retrying. Extra files are left alone.
 
-Open a new Copilot Chat and type `/cleanup`. Select the skill and ask for a preview only, without fetching or applying. If the suggestion is missing, reload the window and check the active chat provider, profile, skill settings and link target. Model access and terminal permissions are separate from discovery. To preview directly without replacing either client's saved plan, use a temporary state directory.
+Open a new Copilot Chat and type `/cleanup`. Select the skill and ask for a preview only, without fetching or applying. If the suggestion is missing, reload the window and check the active chat provider, profile, skill settings and link target. Model access and terminal permissions are separate from discovery. For a preview with isolated state, use a temporary state directory.
 
 ```sh
 XDG_STATE_HOME="$(mktemp -d)" python3 ~/.copilot/skills/cleanup/scripts/agent_cleanup.py scan --only agents --all --min-size 0
@@ -120,7 +120,7 @@ The scanner checks local VS Code and Insiders profiles for `agentSessionData/*/s
 
 Use `scan --only git --all` to see protected worktrees. Active or uncertain session links protect the checkout and its contents. An archived session still requires normal Git checks. Worktrees discovered only through session metadata outside the requested repositories are review-only. These local databases can be missing or inaccessible. Pin any uncertain checkout with `.keep`.
 
-Recent chat files mapped by a local single-folder `workspace.json` protect the checkout during scan and apply. Idle editors, remote sessions, multi-root workspaces and unsaved buffers may be invisible. Set `AGENT_CLEANUP_PROTECT` to absolute paths separated by semicolons on Windows or colons on macOS and Linux. Keep these settings local. The clients share the last plan by default. Rescan after upgrading, switching operating systems or running another preview.
+Recent chat files mapped by a local single-folder `workspace.json` protect the checkout during scan, apply and archive moves. If a session database or recent workspace mapping exists but cannot be read, close the writer, check access and rescan. Missing mappings, idle editors, remote sessions, multi-root workspaces and unsaved buffers may be invisible. Set `AGENT_CLEANUP_PROTECT` to absolute paths separated by semicolons on Windows or colons on macOS and Linux. Keep these settings local.
 
 ## Use
 
@@ -135,7 +135,7 @@ In your agent, type `/cleanup`, or ask something like *"my disk is full, clean u
 
 ### Without an agent
 
-The script is a standalone CLI:
+Each scan prints a plan ID (`plan_id` in JSON). Version 2 requires that ID for every apply, including a dry run. Copy it from the exact scan you reviewed. Codex and Copilot can save separate plans at the same time. Plans expire after 24 hours. Rescan after an upgrade or a change of operating system.
 
 ```sh
 S=~/.claude/skills/cleanup/scripts/agent_cleanup.py
@@ -143,9 +143,10 @@ S=~/.claude/skills/cleanup/scripts/agent_cleanup.py
 python3 $S scan                          # this repo + agent folders + caches + logs
 python3 $S scan --root ~/code --fetch    # every repo and project under ~/code
 python3 $S scan --only git --remote      # just worktrees and branches, including merged ones on origin
-python3 $S apply --recommended --dry-run # preview
-python3 $S apply 1-9 12                  # do it (plans older than 24h are refused)
-python3 $S apply --remote 14             # remote branches need --remote here too
+PLAN=REVIEWED_PLAN_ID                    # replace with the ID from your chosen scan
+python3 "$S" apply --plan "$PLAN" --recommended --dry-run
+python3 "$S" apply --plan "$PLAN" 1-9 12
+python3 "$S" apply --plan "$PLAN" --remote 14
 ```
 
 | Option | Default | |
@@ -200,7 +201,7 @@ Keep private paths and expected NAS identity in local configuration. Verify the 
 python3 "$S" archive --runs "$RUNS" --destination "$DEST" --days 7 --keep 2 --move
 ```
 
-The move checks for open files and changes, creates a dated folder per run, reads back `run.tar.gz` and compares its SHA-256 with the local package. It records the original path, archive path and digest in `receipt.json`, then rechecks the source before local removal.
+The move checks for open files and changes, creates a dated folder per run, reads back `run.tar.gz` and compares its SHA-256 with the local package. It records the original path, archive path and digest in `receipt.json`. Before local removal it rechecks the transferred package, source, protected paths, retention rules and receipt against the original digest. Keep writers stopped and the destination private throughout the move. These checks cannot lock out concurrent changes.
 
 | Result | Meaning |
 |---|---|
@@ -272,13 +273,13 @@ These rules cover `scan` and `apply`. The [archive workflow](#archive-generated-
 
 - **`scan` doesn't change your files.** It runs git with optional locks off, so it doesn't refresh the index. The merge check may leave a few loose objects that `git gc` removes later. `--fetch` updates remote-tracking refs.
 - **Deletion takes a pick.** `apply --recommended` takes REMOVE items only. NEEDS-DECISION items need their id. KEEP-ACTIVE and SKIP items are refused even by id. Remote branches need `--remote` on both scan and apply.
-- **Re-checked before acting.** `apply` re-runs the classification. A worktree with a new commit or file, an archive or backup with any change inside, a trash with new items: each is skipped. Plans older than 24 hours are refused.
+- **Re-checked before acting.** Each selected item gets a fresh check before execution. The scanner hashes changed Git files, unique ignored content, release outputs, old archives and backups. This can take time for large files. Incomplete inventories cannot authorize removal. Artifact sizes are estimates based on file lengths. Regenerable directories receive age and ownership checks.
 - **git does the removal.** `git worktree remove` without `--force`, so git itself refuses a worktree that has changes. `--force` exists for when you've decided to throw those changes away.
 - **Nothing unmerged is orphaned.** A branch with unmerged work is kept when its worktree goes. A detached worktree's commits, and a deleted branch's commits that no remote has, are saved under `refs/agent-cleanup/` first. A remote branch is deleted with a lease, so the push fails if anyone pushed to it after the scan.
 - **Unknown means hands off.** If running processes can't be listed, every worktree counts as in use. If `git status` fails, the worktree is skipped.
 - **Logged.** Each cleanup action is appended to `~/.local/state/agent-cleanup/history.jsonl`.
 
-Use `apply --dry-run` to preview cleanup commands.
+Use `apply --plan PLAN_ID --dry-run` with the same flags and IDs to preview cleanup commands. A preview cannot guarantee that a later operation will succeed.
 
 ## FAQ
 
@@ -316,7 +317,7 @@ Only when you pass `--remote` to both `scan` and `apply`, and only branches whos
 python3 -m unittest discover -s tests -v
 ```
 
-Tests create disposable Git repositories and VS Code metadata databases. Ubuntu and macOS run the full suite. Windows runs the native integration, VS Code and archive suites. The macOS jobs also mount a temporary disk image to exercise archive moves. Runs containing Mac resource forks are retained. Use a metadata-preserving backup for other extended attributes or ACLs.
+Tests create disposable Git repositories and VS Code metadata databases. Ubuntu, macOS and Windows run full test discovery with platform-specific skips. The macOS jobs also mount a temporary disk image to exercise archive moves. Runs containing Mac resource forks are retained. Use a metadata-preserving backup for other extended attributes or ACLs.
 
 PRs that add an agent's worktree or log location are welcome. Please include a link to where the agent documents it.
 
