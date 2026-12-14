@@ -47,7 +47,16 @@ This fork of [luchasarie/agent-cleanup](https://github.com/luchasarie/agent-clea
 
 ## Install
 
-Use Git and Python 3.9+ on macOS, Linux or WSL. For [native Windows](#native-windows-experimental), use Git for Windows and CPython 3.13. The optional [GitHub CLI](https://cli.github.com) lets cleanup check pull request status. Without it, cleanup uses local Git history and content comparisons.
+Choose the setup for your operating system. **Windows is optional.** macOS and Linux run the tool directly with Python and Git.
+
+| Platform | Setup | Command |
+|---|---|---|
+| macOS | Python 3.9+ and Git | `python3` |
+| Linux | Python 3.9+ and Git | `python3` |
+| WSL | Python 3.9+ and Git inside the Linux distribution | `python3` |
+| [Native Windows](#native-windows-experimental) (experimental) | Tested with CPython 3.13 and Git for Windows | `python` |
+
+The optional [GitHub CLI](https://cli.github.com) lets cleanup check pull request status. Without it, cleanup uses local Git history and content comparisons.
 
 Clone the repository for the [standalone CLI](#without-an-agent) or the built-in skill installer.
 
