@@ -1,12 +1,15 @@
 import json
 import os
-from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
 import unittest
+import uuid
+from argparse import Namespace
+from pathlib import Path
 from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills/cleanup/scripts"
@@ -41,7 +44,6 @@ class ArchiveTest(unittest.TestCase):
         (third / ".archive-ready").touch()
 
     def test_retention_floor_and_order(self):
-        from argparse import Namespace
         for days, keep in ((6, 2), (7, 1)):
             opts = Namespace(runs=self.root, destination=self.dest, move=True, days=days, keep=keep)
             self.assertEqual(archive.command(opts), 1)
@@ -85,6 +87,26 @@ class ArchiveTest(unittest.TestCase):
             self.skipTest("Windows symlink privilege unavailable")
         self.assertNotIn(self.old, archive.inspect_runs(self.root))
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires a macOS resource fork")
+    def test_resource_fork_pins_run(self):
+        self.assertIn(self.old, archive.inspect_runs(self.root))
+        (self.old / "log.txt/..namedfork/rsrc").write_bytes(b"keep")
+        self.assertNotIn(self.old, archive.inspect_runs(self.root))
+
+    @unittest.skipUnless(os.getenv("AGENT_CLEANUP_TEST_SHARE"), "requires a separate test volume")
+    def test_mounted_round_trip(self):
+        self.third_run()
+        dest = Path(os.environ["AGENT_CLEANUP_TEST_SHARE"]) / ("cleanup-test-" + uuid.uuid4().hex)
+        dest.mkdir()
+        self.addCleanup(shutil.rmtree, dest)
+        opts = Namespace(runs=self.root, destination=dest, move=True, days=7, keep=2)
+        self.assertEqual(archive.command(opts), 0)
+        self.assertFalse(self.old.exists())
+        self.assertTrue(self.new.exists())
+        package, = dest.glob("*/run.tar.gz")
+        with tarfile.open(package) as data:
+            self.assertEqual(data.extractfile("old/log.txt").read(), b"hello")
+
     def test_verified_round_trip(self):
         entries = archive.inspect_runs(self.root)[self.old]
         with patch.object(archive, "volume", return_value="test"):
@@ -109,7 +131,6 @@ class ArchiveTest(unittest.TestCase):
         self.assertEqual((self.old / "log.txt").read_text(), "new work")
 
     def test_move_rechecks_after_publication(self):
-        from argparse import Namespace
         self.third_run()
         opts = Namespace(runs=self.root, destination=self.dest, move=True, days=7, keep=2)
         with patch.object(archive, "volume", return_value=("mount", -1, 12)), \
@@ -123,7 +144,6 @@ class ArchiveTest(unittest.TestCase):
         self.assertTrue(self.new.exists())
 
     def test_receipt_changed_after_publish(self):
-        from argparse import Namespace
         self.third_run()
         opts = Namespace(runs=self.root, destination=self.dest, move=True, days=7, keep=2)
         store = archive.store

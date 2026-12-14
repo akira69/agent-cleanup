@@ -2,14 +2,15 @@
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
 import uuid
+from pathlib import Path
 
 
 def reparse(path):
@@ -116,6 +117,13 @@ def inspect_runs(root):
             elif not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
                 pinned.add(run)
                 continue
+            elif sys.platform == "darwin":
+                # tarfile only stores the data fork. Propagate access errors.
+                try:
+                    if (path / "..namedfork/rsrc").stat().st_size:
+                        pinned.add(run)
+                except FileNotFoundError:
+                    pass
             entries[path] = (info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_size)
         ready = run / ".archive-ready"
         if ready in entries and ready.is_file() and ready.stat().st_size == 0 and not run.name.startswith("."):
@@ -137,7 +145,7 @@ def idle(run):
     if os.name == "nt":
         return windows_idle(run, archiving=True)
     result = subprocess.run(["lsof", "-nP", "-Fn", "+D", str(run)],
-                            capture_output=True, timeout=120)
+                            capture_output=True, timeout=120, check=False)
     return result.returncode == 1 and not result.stdout and not result.stderr
 
 

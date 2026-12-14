@@ -110,7 +110,17 @@ To roll back Copilot discovery, run `python3 scripts/install_shared.py --unlink`
 
 `scan --only agents --all --min-size 0` reports session storage as **SKIP**. It measures files without reading conversations. The scanner checks Code and Code - Insiders under `~/Library/Application Support` on macOS and `$XDG_CONFIG_HOME` (default `~/.config`) on Linux. It looks for `User/workspaceStorage/*/{chatSessions,chatEditingSessions}`, empty-window chats and `User/globalStorage/github.copilot-chat`. These are local implementation details and can vary. The extension directory includes other state, so its size is an upper bound for chat history. Set `AGENT_CLEANUP_VSCODE_USER` to an additional local User directory if needed.
 
-Recent chat files mapped by a local single-folder `workspace.json` protect the checkout during scan and apply. Process working directories, Git locks, recent changes and run markers provide additional checks. Idle editors, remote sessions, multi-root workspaces and unsaved buffers may be invisible. Pin uncertain paths in both clients with `AGENT_CLEANUP_PROTECT` (colon-separated absolute paths), or place `.keep` in the folder. Keep these settings local. The clients share the last plan by default. Rescan and confirm the current IDs if another session has scanned since your preview.
+The scanner checks local VS Code and Insiders profiles for `agentSessionData/*/session.db`. It reads selected ownership and archive fields from `session_metadata` in read-only mode. It labels a worktree **VS Code Copilot** when the session's checkout and repository agree with Git registration. Opening a folder in VS Code alone does not establish ownership.
+
+| Platform | Default VS Code data folder |
+|---|---|
+| macOS | `~/Library/Application Support/Code` |
+| Windows | `%APPDATA%\Code` |
+| Linux | `$XDG_CONFIG_HOME/Code` or `~/.config/Code` |
+
+Use `scan --only git --all` to see protected worktrees. Active or uncertain session links protect the checkout and its contents. An archived session still requires normal Git checks. Worktrees discovered only through session metadata outside the requested repositories are review-only. These local databases can be missing or inaccessible. Pin any uncertain checkout with `.keep`.
+
+Recent chat files mapped by a local single-folder `workspace.json` protect the checkout during scan and apply. Idle editors, remote sessions, multi-root workspaces and unsaved buffers may be invisible. Set `AGENT_CLEANUP_PROTECT` to absolute paths separated by semicolons on Windows or colons on macOS and Linux. Keep these settings local. The clients share the last plan by default. Rescan after upgrading, switching operating systems or running another preview.
 
 ## Use
 
@@ -244,7 +254,7 @@ Left alone: open PRs, anything touched in the last `--stale-days`, branches crea
 | Agent | Worktrees | Logs and state | Built-in retention |
 |---|---|---|---|
 | Claude Code | `<repo>/.claude/worktrees/` (via `git worktree list`) | `~/.claude/projects`, `file-history`, `debug`, `shell-snapshots`, `paste-cache` | `cleanupPeriodDays` (default 30) |
-| VS Code / Copilot | Git registration, including `<repo>.worktrees/` | VS Code User storage and `$COPILOT_HOME` (default `~/.copilot`) session-state, session-store.db and logs | review only |
+| VS Code / Copilot | Git registration and local Copilot worktree metadata | VS Code User storage, agentSessionData and `$COPILOT_HOME` (default `~/.copilot`) session-state, session-store.db and logs | review only |
 | Codex | `$CODEX_HOME/worktrees` | `$CODEX_HOME/sessions`, `archived_sessions`, `log` | none |
 | Gemini CLI | | `~/.gemini/tmp` | `general.sessionRetention` (default 30d) |
 | OpenCode | | `~/.local/share/opencode/snapshot`, `log` | none; `"snapshot": false` turns snapshots off |
@@ -306,7 +316,7 @@ Only when you pass `--remote` to both `scan` and `apply`, and only branches whos
 python3 -m unittest discover -s tests -v
 ```
 
-The tests build real repositories (squash merges, dirty, deleted, detached and rebasing worktrees, ignored secrets, orphans, a remote that moves after the scan, stale artifacts, trash and agent logs) in a temp dir with a throwaway `HOME`. Archive tests cover retention, pinned and tracked files, missing mounts, checksum failures, late writes and recovery. The CI workflow targets Ubuntu and macOS.
+Tests create disposable Git repositories and VS Code metadata databases. Ubuntu and macOS run the full suite. Windows runs the native integration, VS Code and archive suites. The macOS jobs also mount a temporary disk image to exercise archive moves. Runs containing Mac resource forks are retained. Use a metadata-preserving backup for other extended attributes or ACLs.
 
 PRs that add an agent's worktree or log location are welcome. Please include a link to where the agent documents it.
 

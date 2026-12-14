@@ -1,14 +1,11 @@
 """Native Windows integration tests. All destructive actions use disposable fixtures."""
 import json
 import os
-import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 import unittest
-import uuid
 from argparse import Namespace
 from pathlib import Path
 from unittest.mock import patch
@@ -80,24 +77,3 @@ class WindowsTest(unittest.TestCase):
         self.assertTrue(target.exists())
         subprocess.run(apply, env=env, check=True)
         self.assertFalse(target.exists())
-
-    @unittest.skipUnless(os.getenv("AGENT_CLEANUP_TEST_SHARE"), "requires a disposable SMB test folder")
-    def test_smb_round_trip(self):
-        for name in ("old", "second", "newest"):
-            run = self.project / name
-            run.mkdir()
-            (run / ".archive-ready").touch()
-        old = self.project / "old"
-        (old / "log.txt").write_bytes(b"fixture")
-        stamp = time.time() - 10 * 86400
-        for path in [*old.iterdir(), old]:
-            os.utime(path, (stamp, stamp))
-        dest = Path(os.environ["AGENT_CLEANUP_TEST_SHARE"]) / ("cleanup-test-" + uuid.uuid4().hex)
-        dest.mkdir()
-        self.addCleanup(shutil.rmtree, dest)
-        opts = Namespace(runs=self.project, destination=dest, move=True, days=7, keep=2)
-        self.assertEqual(archive.command(opts), 0)
-        self.assertFalse(old.exists())
-        package, = dest.glob("*/run.tar.gz")
-        with tarfile.open(package) as data:
-            self.assertEqual(data.extractfile("old/log.txt").read(), b"fixture")

@@ -18,7 +18,9 @@ OLD = time.time() - 60 * 86400
 
 class Fixture(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="agent-cleanup-test-")).resolve()
+        temp = tempfile.TemporaryDirectory(prefix="agent-cleanup-test-")
+        self.addCleanup(temp.cleanup)
+        self.tmp = Path(temp.name).resolve()
         self.home = self.tmp / "home"
         self.home.mkdir()
         self.env = dict(os.environ, HOME=str(self.home), XDG_STATE_HOME=str(self.tmp / "state"),
@@ -36,9 +38,6 @@ class Fixture(unittest.TestCase):
         self.sh("git", "clone", "-q", str(self.origin), str(self.repo))
         self.commit(self.repo, "README.md", "hello\n")
         self.git("push", "-q", "-u", "origin", "main")
-
-    def tearDown(self):
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def sh(self, *args, cwd=None, env=None):
         return subprocess.run(args, cwd=cwd, env=env or self.env, check=True,
@@ -540,6 +539,18 @@ class ApplyTests(Fixture):
         self.assertIn("failed: git refused", out)
         self.assertIn("local-only commits saved as refs/agent-cleanup/branches/local-", out)
 
+    def test_apply_requires_a_local_platform_plan(self):
+        wt = self.merged_worktree()
+        item = self.find(self.scan(), "worktree", str(wt))
+        plan_file = self.tmp / "state/agent-cleanup/plan.json"
+        plan = json.loads(plan_file.read_text())
+        self.assertEqual(plan.pop("platform"), sys.platform)
+        for changes in ({}, {"platform": "other"}):
+            plan_file.write_text(json.dumps({**plan, **changes}))
+            result = self.cli("apply", str(item["id"]), check=False)
+            self.assertEqual(result.returncode, 2)
+            self.assertTrue(wt.exists())
+
     def test_plan_without_recent_hours_still_applies(self):
         wt = self.merged_worktree()
         self.scan()
@@ -552,7 +563,7 @@ class ApplyTests(Fixture):
         self.assertFalse(wt.exists())
 
     def test_remote_branch_needs_flag_and_lease(self):
-        wt = self.merged_worktree()
+        self.merged_worktree()
         self.git("push", "-q", "origin", "feat")
         items = self.scan("--remote")
         remote = self.find(items, "remote-branch", "feat")

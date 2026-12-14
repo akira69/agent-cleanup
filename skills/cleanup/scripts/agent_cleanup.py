@@ -30,10 +30,12 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
@@ -603,7 +605,7 @@ def owned_checkout(path, repo):
 def gitdir_target(dotgit: Path):
     """For a linked worktree's .git file: the admin dir it points to."""
     try:
-        text = dotgit.read_text(errors="replace").strip()
+        text = dotgit.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         return None
     if not text.startswith("gitdir:"):
@@ -849,6 +851,17 @@ def prunable(path: Path, rule, keep_days: int):
                 yield fp, st.st_size
 
 
+def vscode_users():
+    base = HOME / "Library/Application Support" if sys.platform == "darwin" else Path(
+        os.getenv("XDG_CONFIG_HOME") or HOME / ".config")
+    if os.name == "nt":
+        base = Path(os.getenv("APPDATA") or HOME / "AppData/Roaming")
+    users = [base / edition / "User" for edition in ("Code", "Code - Insiders")]
+    if os.getenv("AGENT_CLEANUP_VSCODE_USER"):
+        users.append(expand(os.environ["AGENT_CLEANUP_VSCODE_USER"]))
+    return set(users)
+
+
 def session_storage():
     """Yield (label, path, workspace metadata) without opening transcripts."""
     for label, path in (
@@ -859,14 +872,8 @@ def session_storage():
     copilot = Path(os.getenv("COPILOT_HOME") or HOME / ".copilot").expanduser()
     for name in ("session-state", "session-store.db", "logs"):
         yield "Copilot CLI", copilot / name, None
-    base = HOME / "Library/Application Support" if sys.platform == "darwin" else Path(
-        os.getenv("XDG_CONFIG_HOME") or HOME / ".config")
-    if os.name == "nt":
-        base = Path(os.getenv("APPDATA") or HOME / "AppData/Roaming")
-    users = [base / edition / "User" for edition in ("Code", "Code - Insiders")]
-    if os.getenv("AGENT_CLEANUP_VSCODE_USER"):
-        users.append(expand(os.environ["AGENT_CLEANUP_VSCODE_USER"]))
-    for user in users:
+    for user in vscode_users():
+        yield "VS Code agent sessions", user.parent / "agentSessionData", None
         yield "VS Code Copilot", user / "globalStorage/github.copilot-chat", None
         yield "VS Code", user / "globalStorage/emptyWindowChatSessions", None
         for name in ("chatSessions", "chatEditingSessions"):
@@ -874,9 +881,129 @@ def session_storage():
                 yield "VS Code", path, path.parent / "workspace.json"
 
 
-def protected_paths(opts):
+def local_folder(value):
+    """Decode only local absolute file URIs, including VS Code's escaped drive colon."""
+    if not isinstance(value, str):
+        return None
+    uri = urlsplit(value)
+    if uri.scheme != "file" or uri.netloc or uri.query or uri.fragment or not uri.path.startswith("/"):
+        return None
+    # CPython 3.13 checks the drive separator before decoding escapes.
+    raw = re.sub(r"^/([a-zA-Z])%3[aA]/", r"/\1:/", uri.path) if os.name == "nt" else uri.path
+    name = url2pathname(raw)
+    if name.replace("\\", "/").startswith("//") or "\x00" in name:
+        return None
+    path = Path(name)
+    return path if path.is_absolute() else None
+
+
+def linked_checkout(path, repo):
+    """Verify both Git pointers without executing commands in a session-supplied directory."""
+    dotgit = path / ".git"
+    if not dotgit.is_file() or dotgit.is_symlink() or repo == path:
+        return None
+    admin = gitdir_target(dotgit)
+    if (not admin or admin.is_symlink() or not admin.parent.samefile(repo / ".git/worktrees")
+            or any(not (admin / f).is_file() or (admin / f).is_symlink() for f in ("gitdir", "commondir", "HEAD"))):
+        return None
+    backlink = (admin / "gitdir").read_text(encoding="utf-8").strip()
+    common = (admin / "commondir").read_text(encoding="utf-8").strip()
+    if not (admin / backlink).samefile(dotgit) or not (admin / common).samefile(repo / ".git"):
+        return None
+    head = (admin / "HEAD").read_text(encoding="utf-8").strip()
+    branch = head.removeprefix("ref: refs/heads/")
+    if branch == head and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
+        return None
+    # Use Git's spelling on case-insensitive or Unicode-normalizing volumes.
+    return (admin / backlink).resolve().parent, admin.resolve().parents[2], branch if branch != head else ""
+
+
+def session_metadata(db):
+    uri = db.absolute().as_uri() + "?mode=ro"
+    wal = Path(str(db) + "-wal")
+    if not (wal.exists() and wal.stat().st_size) and not Path(str(db) + "-journal").exists():
+        uri += "&immutable=1"  # Avoid creating WAL sidecars on offline databases.
+    with closing(sqlite3.connect(uri, uri=True, timeout=0.2)) as conn:
+        conn.execute("PRAGMA trusted_schema=OFF")
+        return dict(conn.execute(
+            "SELECT key, value FROM session_metadata WHERE key IN "
+            "('copilot.worktree.path','copilot.worktree.repositoryRoot',"
+            "'copilot.worktree.branchName','isArchived')"))
+
+
+def copilot_worktrees(pins):
+    """Read only explicit worktree metadata. Any non-archived session protects the checkout."""
+    sessions = {}
+    for user in vscode_users():
+        for db in (user.parent / "agentSessionData").glob("*/session.db"):
+            path = None
+            try:
+                if (not db.is_file() or db.is_symlink() or db.parent.is_symlink()
+                        or (os.name == "nt" and (reparse(db) or reparse(db.parent)))):
+                    continue
+                meta = session_metadata(db)
+                path = local_folder(meta.get("copilot.worktree.path", ""))
+                if not path:
+                    continue
+                if path.is_symlink() or (os.name == "nt" and reparse(path)):
+                    pins.add(path.resolve())
+                    continue
+                path = path.resolve()
+                repo = local_folder(meta.get("copilot.worktree.repositoryRoot", ""))
+                checkout = linked_checkout(path, repo.resolve()) if repo else None
+                if not checkout:
+                    pins.add(path)
+                    continue
+                path, repo, branch = checkout
+                if meta.get("copilot.worktree.branchName", branch) != branch:
+                    pins.add(path)
+                    continue
+                flag = str(meta.get("isArchived")).lower()
+                state = {"true": "archived", "1": "archived", "false": "active",
+                         "0": "active", "": "active"}.get(flag, "unknown")
+                if state != "archived":
+                    pins.add(path)
+                previous = sessions.get(path)
+                if not previous or previous[2] == "archived" or state == "active":
+                    sessions[path] = (repo, branch, state)
+            except sqlite3.Error:
+                print(f"warning: cannot read VS Code session metadata at {db}", file=sys.stderr)
+            except (OSError, ValueError, TypeError, RuntimeError):
+                if path:
+                    pins.add(path)
+    return sessions
+
+
+def label_sessions(items, sessions, discover=False):
+    """Keep metadata-only discoveries review-only and outside fetch and branch scans."""
+    remaining = sessions.copy()
+    for entry in items:
+        if entry["kind"] != "worktree":
+            continue
+        path = Path(entry["path"])
+        session = remaining.pop(path, None)
+        if not session:
+            continue
+        repo, branch, state = session
+        if Path(entry["repo"]) != repo or entry.get("branch") != branch:
+            entry.update({"class": "SKIP", "note": "VS Code worktree registration changed"})
+            continue
+        entry.update(owner="VS Code Copilot", session_state=state)
+        if state != "archived":
+            entry["class"] = "SKIP"
+        entry["note"] = f"VS Code Copilot ({state}) · " + entry["note"]
+    if discover:
+        for path, (repo, branch, state) in remaining.items():
+            items.append(item("worktree", "SKIP", path, f"VS Code Copilot ({state}) · outside scan scope",
+                              repo=str(repo), branch=branch, owner="VS Code Copilot", session_state=state))
+
+
+def protected_paths(opts, sessions=None):
     """Rebuild local pins and recent single-folder VS Code activity on each pass."""
     paths = {expand(p).resolve() for p in os.getenv("AGENT_CLEANUP_PROTECT", "").split(os.pathsep) if p}
+    found = copilot_worktrees(paths)
+    if sessions is not None:
+        sessions.update(found)
     for _, path, metadata in session_storage():
         paths.add(path.resolve())
         if not metadata:
@@ -885,9 +1012,9 @@ def protected_paths(opts):
             newest, _, complete = tree_stamp(path)
             if complete and NOW - newest >= getattr(opts, "recent_hours", 24) * 3600:
                 continue
-            uri = urlsplit(json.loads(metadata.read_text()).get("folder", ""))
-            if uri.scheme == "file" and not uri.netloc and uri.path.startswith("/"):
-                paths.add(Path(url2pathname(uri.path)).resolve())
+            folder = local_folder(json.loads(metadata.read_text()).get("folder", ""))
+            if folder:
+                paths.add(folder.resolve())
         except (OSError, ValueError, AttributeError, TypeError):
             continue  # No reliable mapping for remote, multi-root or stale workspace records.
     return paths
@@ -992,7 +1119,8 @@ def trash_items(opts):
 # ---------------------------------------------------------------- scan
 
 def scan(opts):
-    pins = protected_paths(opts)
+    sessions = {}
+    pins = protected_paths(opts, sessions)
     cwds = process_cwds()
     if os.name == "nt":
         print("Windows checks for busy files and directories at apply time. Close editors first.",
@@ -1022,6 +1150,7 @@ def scan(opts):
             for res in ex.map(lambda r: RepoScan(r, opts, cwds, pins).scan(), repos):
                 items += res
         items += orphan_items(orphans, cwds)
+        label_sessions(items, sessions, discover=True)
     if "artifacts" in cats:
         removable = {i["path"] for i in items if i["class"] == "REMOVE"}
         projects = {}
@@ -1137,8 +1266,7 @@ def cmd_scan(opts):
     plan = {"version": VERSION, "created": dt.datetime.now().isoformat(timespec="seconds"),
             "created_ts": NOW, "options": {k: v for k, v in vars(opts).items() if k != "func"},
             "items": items}
-    if os.name == "nt":
-        plan["platform"] = sys.platform
+    plan["platform"] = sys.platform
     PLAN_FILE.write_text(json.dumps(plan, indent=1))
     if opts.json:
         print(json.dumps(plan, indent=1))
@@ -1166,7 +1294,8 @@ def parse_ids(tokens):
 
 def recheck(planned, opts):
     """Current state of each planned item, re-derived the same way scan did."""
-    pins = protected_paths(opts)
+    sessions = {}
+    pins = protected_paths(opts, sessions)
     cwds = process_cwds()
     fresh = {}
     windows_caches = cache_items() if os.name == "nt" and any(i["kind"] == "cache" for i in planned) else []
@@ -1204,6 +1333,11 @@ def recheck(planned, opts):
                 continue  # Old plans may still offer session deletion.
             fresh[i["key"]] = dict(i)  # rules are re-applied at delete time (age only grows)
     protect_items((i for i in fresh.values() if i["kind"] != "worktree"), pins)
+    label_sessions(fresh.values(), sessions)
+    for entry in planned:
+        current = fresh.get(entry["key"])
+        if current and current.get("session_state") != entry.get("session_state"):
+            del fresh[entry["key"]]
     return fresh
 
 
@@ -1336,7 +1470,7 @@ def cmd_apply(opts):
         print("No plan found. Run `scan` first.", file=sys.stderr)
         return 2
     plan = json.loads(PLAN_FILE.read_text())
-    if plan.get("platform", None if os.name == "nt" else sys.platform) != sys.platform:
+    if plan.get("platform") != sys.platform:
         print("Run scan again on this platform before applying.", file=sys.stderr)
         return 2
     age_h = (time.time() - plan.get("created_ts", 0)) / 3600
