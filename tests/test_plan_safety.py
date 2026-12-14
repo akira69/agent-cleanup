@@ -80,6 +80,27 @@ class PlanTests(Fixture):
         self.assertIn("skipped", self.cli("apply", str(row["id"])).stdout)
         self.assertTrue(release.exists())
 
+    def test_nested_trash_edit_and_restored_log_require_new_approval(self):
+        trash = self.old_file(self.home / ".local/share/Trash/files/project/sub/report")
+        log = self.old_file(self.home / ".claude/debug/old.log")
+        rows = self.scan("--only", "agents,trash")
+        self.assertEqual({row["kind"] for row in rows}, {"agent-data", "trash"})
+        trash.write_bytes(b"replaced")
+        os.utime(trash, (OLD, OLD))
+        restored = self.old_file(log.with_name("restored.log"))
+        result = self.cli("apply", "1", "2")
+        self.assertEqual(result.stdout.count("skipped"), 2, result.stdout)
+        self.assertTrue(all(p.exists() for p in (trash, log, restored)))
+        self.scan("--only", "agents,trash")
+        self.assertEqual(self.cli("apply", "1", "2").returncode, 0)
+        self.assertFalse(any(p.exists() for p in (trash, log, restored)))
+
+    def test_recommended_cannot_override_picked_ids(self):
+        self.old_file(self.dev / "old.zip")
+        self.scan("--only", "archives")
+        result = self.cli("apply", "--recommended", "1", "--dry-run", check=False)
+        self.assertEqual(result.returncode, 2)
+
     def test_force_is_visible_in_preview(self):
         wt = self.worktree("changes", "draft")
         (wt / "new").touch()

@@ -657,8 +657,9 @@ class ApplyTests(Fixture):
 
     def test_bad_ids_rejected(self):
         self.scan()
-        p = self.cli("apply", "5-2", check=False)
-        self.assertEqual(p.returncode, 2)
+        for ids in ("5-2", "1-999999999999", "0"):
+            p = self.cli("apply", ids, check=False)
+            self.assertEqual(p.returncode, 2)
 
     def test_artifacts_deleted(self):
         proj = self.dev / "old-site"

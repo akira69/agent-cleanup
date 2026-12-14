@@ -1249,6 +1249,17 @@ def protect_items(items, pins, *, inspected=False):
         entry.update({"class": "SKIP", "note": "protected workspace, session data, nested checkout or run"})
 
 
+def selection_fingerprint(targets):
+    """Bind a bulk action to the exact reviewed names and contents."""
+    digest = hashlib.sha256()
+    for target in sorted(targets):
+        stamp = deep_fingerprint(target)
+        if not stamp:
+            return None
+        digest.update(os.fsencode(target) + b"\0" + stamp[1].encode())
+    return digest.hexdigest()
+
+
 def agent_data_items(opts):
     out = []
     seen = set()
@@ -1258,14 +1269,15 @@ def agent_data_items(opts):
             out.append(item("session-storage", "SKIP", path, f"{label} storage, review only", size=du(path)))
     for agent, d, what, retention, rule in AGENT_DATA:
         path = expand(d)
-        if not path.is_dir():
+        if not path.is_dir() or path.is_symlink():
             continue
-        old = sum(size for _, size in prunable(path, rule, opts.keep_days))
-        if old < opts.min_size:
+        targets = {Path(p): size for p, size in prunable(path, rule, opts.keep_days)}
+        old = sum(targets.values())
+        if not targets or old < opts.min_size or not (fingerprint := selection_fingerprint(targets)):
             continue
         out.append(item("agent-data", "NEEDS-DECISION", path,
                         f"{agent} {what} older than {opts.keep_days}d; retention: {retention}",
-                        size=old, agent=agent, rule=rule, keep_days=opts.keep_days))
+                        size=old, agent=agent, rule=rule, keep_days=opts.keep_days, fingerprint=fingerprint))
     return out
 
 
@@ -1273,28 +1285,20 @@ def trash_entries(t: Path):
     """Top-level items in the trash (Linux keeps them under files/ and info/)."""
     entries = []
     for sub in ((t / "files", t / "info") if (t / "files").is_dir() else (t,)):
+        if sub.is_symlink():
+            raise ValueError(f"Refusing linked trash directory {sub}")
         if sub.is_dir():
             entries += sorted(sub.iterdir())
     return entries
 
 
-def trash_fingerprint(t: Path) -> str:
-    h = hashlib.sha256()
-    for e in trash_entries(t):
-        try:
-            h.update(f"{e}:{int(e.lstat().st_mtime)}\n".encode())
-        except OSError:
-            pass
-    return h.hexdigest()
-
-
 def trash_items(opts):
     for t in (HOME / ".local/share/Trash", HOME / ".Trash"):
-        if t.is_dir():
+        if t.is_dir() and not t.is_symlink():
             size = du(t)
-            if size >= opts.min_size:
+            if size >= opts.min_size and (fingerprint := selection_fingerprint(trash_entries(t))):
                 return [item("trash", "NEEDS-DECISION", t, "files already deleted to the trash",
-                             size=size, fingerprint=trash_fingerprint(t))]
+                             size=size, fingerprint=fingerprint)]
     return []
 
 
@@ -1473,7 +1477,7 @@ def cmd_scan(opts):
 
 # ---------------------------------------------------------------- apply
 
-def parse_ids(tokens):
+def parse_ids(tokens, count):
     ids = set()
     for tok in tokens:
         for part in tok.split(","):
@@ -1482,7 +1486,10 @@ def parse_ids(tokens):
             m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
             if not m or (m.group(2) and int(m.group(2)) < int(m.group(1))):
                 raise ValueError(f"bad id or range: {part}")
-            ids.update(range(int(m.group(1)), int(m.group(2) or m.group(1)) + 1))
+            first, last = int(m.group(1)), int(m.group(2) or m.group(1))
+            if first < 1 or last > count:
+                raise ValueError(f"unknown id or range: {part}")
+            ids.update(range(first, last + 1))
     return ids
 
 
@@ -1528,13 +1535,16 @@ def recheck(entry, opts):
                     wt["path"] == str(path) and not wt["locked"] for wt in worktrees(owner)):
                 return None
         rows = artifact_items(path, entry["is_git"], opts, cwds)
-    elif kind == "trash" and path.is_dir():
-        rows = [dict(entry, fingerprint=trash_fingerprint(path))]
+    elif kind in ("trash", "agent-data") and path.is_dir() and not path.is_symlink():
+        if kind == "trash":
+            targets = trash_entries(path)
+        elif any(path == expand(d) and entry["rule"] == rule for _, d, _, _, rule in AGENT_DATA):
+            targets = [Path(p) for p, _ in prunable(path, entry["rule"], entry["keep_days"])]
+        else:
+            return None
+        rows = [dict(entry, fingerprint=selection_fingerprint(targets), targets=targets)]
     elif kind == "cache":
         rows = [row for row in cache_items(entry["name"]) if row["command"] == entry["command"]]
-    elif kind == "agent-data" and path.is_dir() and any(
-            path == expand(d) and entry["rule"] == rule for _, d, _, _, rule in AGENT_DATA):
-        rows = [dict(entry)]
     current = next((row for row in rows if row["key"] == entry["key"]), None)
     if current is None:
         return None
@@ -1623,22 +1633,12 @@ def execute(i, opts):
         for child in Path(path).iterdir():
             safe_rmtree(child)
         return "emptied"
-    if k == "agent-data":
-        n = 0
-        for target, _ in list(prunable(Path(path), i["rule"], i["keep_days"])):
-            safe_rmtree(Path(target))
-            n += 1
-        for root, dirs, files in os.walk(path, topdown=False) if os.name != "nt" else ():
-            if root != path and not dirs and not files:
-                try:
-                    os.rmdir(root)
-                except OSError:
-                    pass
-        return f"deleted {n} item(s) older than {i['keep_days']}d"
-    if k == "trash":
-        for e in trash_entries(Path(path)):
-            safe_rmtree(e)
-        return "trash emptied"
+    if k in ("agent-data", "trash"):
+        for target in i["targets"]:
+            safe_rmtree(target)
+        if k == "trash":
+            return "trash emptied"
+        return f"deleted {len(i['targets'])} item(s) older than {i['keep_days']}d"
     raise RuntimeError(f"no action for kind {k}")
 
 
@@ -1708,13 +1708,9 @@ def cmd_apply(opts):
                   and (i["kind"] != "remote-branch" or opts.remote)]
     else:
         try:
-            ids = parse_ids(opts.ids)
+            ids = parse_ids(opts.ids, len(items))
         except ValueError as e:
             print(e, file=sys.stderr)
-            return 2
-        unknown = ids - {i["id"] for i in items}
-        if unknown:
-            print(f"Unknown id(s): {sorted(unknown)}", file=sys.stderr)
             return 2
         chosen = [i for i in items if i["id"] in ids]
     if not chosen:
@@ -1811,8 +1807,8 @@ def main(argv=None):
         here = git(os.getcwd(), "rev-parse", "--show-toplevel")
         if here:
             opts.repo = [here]
-    if opts.cmd == "apply" and not opts.ids and not opts.recommended:
-        ap.error("give item ids or --recommended")
+    if opts.cmd == "apply" and bool(opts.ids) == opts.recommended:
+        ap.error("choose either item ids or --recommended")
     if not shutil.which("git"):
         ap.error("git is required")
     try:
