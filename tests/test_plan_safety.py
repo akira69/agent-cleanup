@@ -154,7 +154,7 @@ class PlanTests(Fixture):
             os.utime(folder, (OLD, OLD))
         with patch.object(cleanup, "du", side_effect=AssertionError("second size walk")), \
                 patch.object(cleanup, "protected_paths", return_value=set()), \
-                patch.object(cleanup, "AGENT_WORKTREE_ROOTS", []):
+                patch.object(cleanup, "AGENT_WORKTREE_ROOTS", {}):
             opts = Namespace(root=[str(self.dev)], agent_root=[], repo=[], only=["artifacts"],
                              depth=1, stale_days=0, min_size=0, fetch=False)
             row = self.find(cleanup.scan(opts), "artifacts", str(modules.parent))

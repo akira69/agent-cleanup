@@ -3,7 +3,7 @@ name: cleanup
 description: Organize generated development runs, archive completed runs to a NAS, reclaim disk space and prune branches left behind by AI coding agents - merged or abandoned git worktrees, merged branches, stale build artifacts (node_modules, .venv, target), old archives and backups, package caches, and agent logs and review-only session history. Use when the user runs /cleanup, says the disk is full, or asks to clean up worktrees, branches, or storage.
 license: MIT
 metadata:
-  version: "2.0.0"
+  version: "2.1.0"
   repository: https://github.com/akira69/agent-cleanup
 ---
 
@@ -11,13 +11,13 @@ metadata:
 
 Python 3.9+ and git on macOS, Linux or WSL. gh (GitHub CLI) is optional and lets squash-merged branches be recognised by PR state.
 
-Native Windows (experimental) uses CPython 3.13 and Git for Windows. Use `python`, semicolon-separated protection paths and a private mapped SMB or UNC folder. Confirm share identity and inherited permissions. Windows probes exclusive file and directory access at apply and move time instead of using lsof. Close editors and stop writers first. Keep files that require Windows metadata, ACLs or alternate streams. Do not use the Unix shared installer on Windows.
+Native Windows (experimental) uses CPython 3.13 and Git for Windows. Use `python`, semicolon-separated protection paths and a private mapped SMB or UNC folder. Confirm share identity and inherited permissions. Windows probes exclusive file and directory access at apply and move time instead of using lsof. Close editors and stop writers first. Keep files that require Windows metadata, ACLs or alternate streams.
 
 Free disk space and prune branches with one scan, one confirmation, and one apply. Every deletion goes through `scripts/agent_cleanup.py` in this skill's directory. Right before acting, it re-checks each git item, artifact folder, archive and the trash, and skips anything that changed since the scan.
 
-## Shared Codex and Copilot use
+## Independent and shared clients
 
-From the trusted repository root, run `python3 scripts/install_shared.py` for setup and after pulling updates. It links Copilot to the maintained Codex installation. Preserve conflicting customizations and reconcile manually. Verify `/cleanup` in a fresh VS Code chat. Use `--unlink` with the installer to remove only its Copilot link. Restore a backed-up installation and matching hash record to undo a shared update.
+The CLI works independently. For installation or updates from a trusted checkout use `python3 scripts/install_shared.py --agent NAME` with `codex`, `copilot`, `both`, `claude` or `agents` (the common ~/.agents directory). With no argument it selects existing Codex and Copilot homes. A fresh dual install maintains separate Windows copies or shares a POSIX link. Preserve customizations. Verify `/cleanup` in a fresh chat.
 
 Codex and Copilot share files. Keep each scan's plan ID with its numbered items. Use Git registration to find worktrees, including sibling `<repo>.worktrees` folders. Never infer ownership from a name. Check both agents for active work. Recent local single-folder VS Code chat activity can be detected, but remote, idle, multi-root and unsaved work can be missed. Use `.keep` or local `AGENT_CLEANUP_PROTECT` paths for uncertain cases. Skip anything of uncertain ownership. Session history is review-only. Use `scan --only agents --all --min-size 0` to inspect sizes. For preview-only requests omit `--fetch`, use a temporary XDG_STATE_HOME and stop after the scan. If session metadata is unreadable, resolve the error before rescanning.
 
@@ -35,6 +35,8 @@ Use this workflow separately from the general cleanup scan. Observe project-spec
 ## 1. Scope
 
 Choose what to scan:
+
+- **Specific clients** Use `scan --agent copilot` or `scan --agent codex` when the user asks for just that client. Repeat `--agent` for combinations. Other choices are `claude`, `cursor`, `conductor`, `vibe-kanban`, `gemini` and `opencode`. This limits results to matching client storage and registered worktrees with their artifacts where supported. Use only local `git,artifacts,agents` categories. Omit `--fetch` and `--remote`. Check all clients for protections. Keep unverified worktrees out of client-specific cleanup.
 
 - **This repo** (default): run from inside it with no `--root`. The scan covers this repo, the agent worktree folders (Codex, Copilot via registered Git worktrees, Cursor, Conductor, Vibe Kanban), package caches, agent logs and the trash.
 - **Whole machine**: the user says disk full, all projects, or everything. Add `--root <dir>` for each folder that holds their projects. Look for the usual ones (`~/code`, `~/dev`, `~/src`, `~/projects`, `~/repos`, `~/Developer`, `~/Documents/*`). If none of them exist, ask the user.

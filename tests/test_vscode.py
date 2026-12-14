@@ -55,6 +55,38 @@ class VSCodeTests(Fixture):
         self.assertEqual(row["session_state"], "active")
         self.assertEqual(row["class"], "SKIP")
 
+    def test_agent_scopes_do_not_include_unrelated_worktrees_or_global_cleanup(self):
+        self.session("active", **self.metadata, isArchived="false")
+        codex = self.home / ".codex/worktrees/task"
+        codex.parent.mkdir(parents=True)
+        self.git("worktree", "add", "-q", "-b", "cx", str(codex))
+        self.worktree("unrelated", "unrelated")
+        for agents, expected in ((["codex"], {codex}), (["copilot"], {self.wt}),
+                                 (["codex", "copilot"], {codex, self.wt})):
+            args = [arg for agent in agents for arg in ("--agent", agent)]
+            result = self.cli("scan", "--repo", str(self.repo), "--json", "--all", *args)
+            rows = json.loads(result.stdout)["items"]
+            self.assertEqual({row["path"] for row in rows if row["kind"] != "session-storage"},
+                             set(map(str, expected)))
+            if "copilot" in agents:
+                self.assertEqual(self.find(rows, "worktree", str(self.wt))["class"], "SKIP")
+
+    def test_scoped_scan_keeps_cross_client_pins(self):
+        codex = self.home / ".codex/worktrees/task"
+        codex.parent.mkdir(parents=True)
+        self.git("worktree", "add", "-q", "-b", "cx", str(codex))
+        (codex / "draft").touch()
+        row = self.find(self.scan("--only", "git", "--agent", "codex"), "worktree", str(codex))
+        self.assertEqual(row["class"], "NEEDS-DECISION")
+        self.env["CODEX_HOME"] = str(self.home / "other")
+        self.assertIn("skipped", self.cli("apply", "--force", str(row["id"])).stdout)
+        del self.env["CODEX_HOME"]
+        self.session("new", **{**self.metadata, "copilot.worktree.path": file_uri(codex),
+                               "copilot.worktree.branchName": "cx"}, isArchived="false")
+        result = self.cli("apply", "--force", str(row["id"]))
+        self.assertIn("skipped", result.stdout)
+        self.assertTrue((codex / "draft").exists())
+
     def test_unknown_state_and_unrelated_database_in_custom_profile(self):
         self.code = self.tmp / "custom profile"
         self.env["AGENT_CLEANUP_VSCODE_USER"] = str(self.code / "User")

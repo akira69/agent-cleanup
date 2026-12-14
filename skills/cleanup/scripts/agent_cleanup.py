@@ -46,7 +46,7 @@ import run_archive
 if os.name == "nt":
     from run_archive import reparse, windows_idle
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 HOME = Path.home()
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local" / "state") / "agent-cleanup"
 LOG_FILE = STATE_DIR / "history.jsonl"
@@ -62,12 +62,16 @@ LONG_LIVED = re.compile(r"^(main|master|trunk|develop|development|dev|staging|st
 # Where agents keep isolated checkouts outside the repo. Worktrees inside a repo
 # (Claude Code's .claude/worktrees, .worktrees) come from `git worktree list`.
 # Extra roots: --agent-root or AGENT_CLEANUP_WORKTREE_ROOTS (os.pathsep-separated).
-AGENT_WORKTREE_ROOTS = [
-    "$CODEX_HOME/worktrees",              # Codex app
-    "~/.cursor/worktrees",                # Cursor parallel agents
-    "~/conductor/workspaces",             # Conductor
-    "/var/tmp/vibe-kanban/worktrees",     # Vibe Kanban (Linux default)
-]
+AGENT_WORKTREE_ROOTS = {
+    "codex": "$CODEX_HOME/worktrees",
+    "cursor": "~/.cursor/worktrees",
+    "conductor": "~/conductor/workspaces",
+    "vibe-kanban": "/var/tmp/vibe-kanban/worktrees",
+}
+AGENT_LABELS = {
+    "codex": {"Codex"}, "claude": {"Claude Code"}, "gemini": {"Gemini CLI"}, "opencode": {"OpenCode"},
+    "copilot": {"Copilot CLI", "VS Code", "VS Code Copilot", "VS Code agent sessions"},
+}
 IN_REPO_WORKTREE_DIRS = (".claude/worktrees", ".worktrees")
 
 # Agent logs, pruned by age. Each entry: agent, directory, what it holds, the
@@ -579,7 +583,7 @@ class RepoScan:
         return item(kind, cls, path, note, repo=str(self.repo), branch=br or "", head=head,
                     fingerprint=f"{head}:{fingerprint}", last_commit=day(last) if last else "")
 
-    def scan(self, only_key=None):
+    def scan(self, only_key=None, scope=None):
         if not self.base_tree:
             return [item("repo", "SKIP", self.repo, f"no base branch '{self.base}' found",
                          repo=str(self.repo))]
@@ -590,6 +594,8 @@ class RepoScan:
         branch_only = only_key and only_key.startswith("branch|")
         for wt in wts:
             path, br = wt["path"], wt["branch"]
+            if scope and (not os.path.isdir(path) or not scope(Path(path), self.repo)):
+                continue
             if only_key and only_key.startswith("worktree|") and only_key not in (
                     item_key("worktree", path, self.repo, br), item_key("worktree", path, self.repo)):
                 continue
@@ -622,7 +628,7 @@ class RepoScan:
             if not branch_only:
                 out.append(self.classify("worktree", br, path, wt["head"], wt["locked"], main_wt))
         refs = ""
-        if not only_key or branch_only:
+        if not scope and (not only_key or branch_only):
             refs = git(self.repo, "for-each-ref", "--format=%(refname:short)%09%(objectname)",
                        "refs/heads") or ""
         for line in refs.splitlines():
@@ -1263,11 +1269,17 @@ def selection_fingerprint(targets):
 def agent_data_items(opts):
     out = []
     seen = set()
+    selected = getattr(opts, "agent", None)
+    labels = set().union(*(AGENT_LABELS.get(name, set()) for name in selected or ()))
     for label, path, _ in session_storage():
+        if selected and label not in labels:
+            continue
         if path.exists() and path.resolve() not in seen:
             seen.add(path.resolve())
             out.append(item("session-storage", "SKIP", path, f"{label} storage, review only", size=du(path)))
     for agent, d, what, retention, rule in AGENT_DATA:
+        if selected and agent not in labels:
+            continue
         path = expand(d)
         if not path.is_dir() or path.is_symlink():
             continue
@@ -1304,6 +1316,16 @@ def trash_items(opts):
 
 # ---------------------------------------------------------------- scan
 
+def in_agent_scope(path, repo, selected, sessions):
+    """Match registered checkouts by verified session or configured storage location."""
+    if path in sessions:
+        return "copilot" in selected
+    if "claude" in selected and repo / ".claude/worktrees" in path.parents:
+        return True
+    return any(expand(folder).resolve() in path.parents
+               for name, folder in AGENT_WORKTREE_ROOTS.items() if name in selected)
+
+
 def scan(opts):
     sessions = {}
     pins = protected_paths(opts, sessions)
@@ -1314,7 +1336,13 @@ def scan(opts):
     elif cwds is None:
         print("warning: could not list running processes; every worktree is treated as in use",
               file=sys.stderr)
-    agent_roots = [expand(p) for p in AGENT_WORKTREE_ROOTS + opts.agent_root
+    selected = getattr(opts, "agent", None)
+
+    def scope(path, repo):
+        return in_agent_scope(path, repo, selected, sessions)
+
+    defaults = [folder for name, folder in AGENT_WORKTREE_ROOTS.items() if not selected or name in selected]
+    agent_roots = [expand(p) for p in defaults + opts.agent_root
                    + [p for p in os.environ.get("AGENT_CLEANUP_WORKTREE_ROOTS", "").split(os.pathsep) if p]]
     for folder in agent_roots + [expand(r) for r in opts.root + opts.repo]:
         if folder.exists():
@@ -1336,19 +1364,22 @@ def scan(opts):
                         repos))
     if "git" in cats:
         with cf.ThreadPoolExecutor(8) as ex:
-            for res in ex.map(lambda r: RepoScan(r, opts, cwds, pins).scan(), repos):
+            for res in ex.map(lambda r: RepoScan(r, opts, cwds, pins).scan(scope=scope if selected else None), repos):
                 items += res
-        items += orphan_items(orphans, cwds)
+        if not selected:
+            items += orphan_items(orphans, cwds)
     if "artifacts" in cats:
         removable = {i["path"] for i in items if i["class"] == "REMOVE"}
         projects = {}
         for r in repos:
             for wt in worktrees(r):
+                if selected and not scope(Path(wt["path"]), r):
+                    continue
                 if (not wt["bare"] and not wt["locked"] and os.path.isdir(wt["path"])
                             and wt["path"] not in removable and owned_checkout(Path(wt["path"]), r)
                             and not rebasing_branch(wt["path"])):
                     projects.setdefault(Path(wt["path"]), True)
-        for root in roots:  # non-git projects directly under a root
+        for root in (() if selected else roots):  # non-git projects directly under a root
             for d in sorted(root.iterdir()) if root.is_dir() else []:
                 if (d.is_dir() and not d.is_symlink() and not (d / ".git").exists()
                         and not d.name.startswith(".") and not d.name.endswith(".worktrees")):
@@ -1366,7 +1397,7 @@ def scan(opts):
         items += trash_items(opts)
 
     protect_items((i for i in items if i["kind"] != "worktree"), pins, inspected=True)
-    label_sessions(items, sessions, discover="git" in cats)
+    label_sessions(items, sessions, discover="git" in cats and (not selected or "copilot" in selected))
 
     def size_of(i):  # only what could be reclaimed is measured
         if i["size"] or not i["path"] or i["kind"] == "branch" or i["class"] in ("KEEP-ACTIVE", "SKIP"):
@@ -1499,6 +1530,7 @@ def recheck(entry, opts):
     path = Path(entry["path"]) if entry["path"] else None
     cwds = process_cwds()
     rows = []
+    repo = None
     if kind in ("worktree", "branch", "remote-branch"):
         repo = Path(entry["repo"])
         if repo.is_dir():
@@ -1530,9 +1562,9 @@ def recheck(entry, opts):
         if path.is_symlink() or (path / ".git").exists() != entry["is_git"]:
             return None
         if entry["is_git"]:
-            owner = main_repo_of(path)
-            if not owner or not owned_checkout(path, owner) or rebasing_branch(path) or not any(
-                    wt["path"] == str(path) and not wt["locked"] for wt in worktrees(owner)):
+            repo = main_repo_of(path)
+            if not repo or not owned_checkout(path, repo) or rebasing_branch(path) or not any(
+                    wt["path"] == str(path) and not wt["locked"] for wt in worktrees(repo)):
                 return None
         rows = artifact_items(path, entry["is_git"], opts, cwds)
     elif kind in ("trash", "agent-data") and path.is_dir() and not path.is_symlink():
@@ -1552,6 +1584,8 @@ def recheck(entry, opts):
     pins = protected_paths(opts, sessions)
     protect_items([current], pins)
     label_sessions([current], sessions)
+    if getattr(opts, "agent", None) and repo and not in_agent_scope(path, repo, opts.agent, sessions):
+        return None
     if current.get("session_state") != entry.get("session_state"):
         return None
     return current
@@ -1764,6 +1798,8 @@ def main(argv=None):
     s.add_argument("--root", action="append", default=[],
                    help="folder of projects to sweep for repos, artifacts, archives and backups (repeatable)")
     s.add_argument("--agent-root", action="append", default=[], help="extra agent worktree folder")
+    s.add_argument("--agent", action="append", choices=sorted(AGENT_LABELS.keys() | AGENT_WORKTREE_ROOTS.keys()),
+                   help="limit results to client storage and registered worktrees (repeatable)")
     s.add_argument("--only", type=lambda v: v.split(","), help=f"comma list from {','.join(CATEGORIES)}")
     s.add_argument("--base", help="base branch for every repo (default: origin/HEAD per repo)")
     s.add_argument("--stale-days", type=int, default=14, help="untouched this long counts as stale (14)")
@@ -1799,6 +1835,11 @@ def main(argv=None):
     opts = ap.parse_args(argv)
     if opts.cmd == "archive":
         return run_archive.command(opts, protected_paths)
+    if opts.cmd == "scan" and opts.agent:
+        allowed = ["agents", "git", "artifacts"]
+        if opts.remote or opts.fetch or (opts.only and set(opts.only) - set(allowed)):
+            ap.error("--agent supports local git,artifacts,agents only. Omit --remote and --fetch.")
+        opts.only = opts.only or allowed
     if opts.cmd == "scan" and opts.only:
         bad = set(opts.only) - set(CATEGORIES)
         if bad:

@@ -153,6 +153,33 @@ class ScanTests(Fixture):
         self.assertIn("skipped", self.cli("apply", str(row["id"])).stdout)
         self.assertTrue(modules.exists())
 
+    def test_agent_filter_with_absent_and_mixed_clients(self):
+        self.assertEqual(self.scan("--only", "agents", "--agent", "copilot"), [])
+        self.assertFalse(any(self.home.iterdir()))
+        stores = {"codex": ".codex/sessions", "copilot": ".copilot/session-state",
+                  "claude": ".claude/projects", "gemini": ".gemini/tmp"}
+        for folder in stores.values():
+            (self.home / folder).mkdir(parents=True)
+        for agent, folder in stores.items():
+            rows = self.scan("--only", "agents", "--agent", agent)
+            self.assertEqual([(i["path"], i["class"]) for i in rows], [(str(self.home / folder), "SKIP")])
+        rows = self.scan("--only", "agents")
+        self.assertEqual(len(rows), len(stores))
+        for flags in (("--only", "caches"), ("--remote",), ("--agent", "typo")):
+            self.assertEqual(self.cli("scan", "--agent", "codex", *flags, check=False).returncode, 2)
+
+    def test_client_selection_limits_log_actions(self):
+        logs = [self.home / name for name in (".codex/log/old", ".claude/debug/old")]
+        for log in logs:
+            log.parent.mkdir(parents=True)
+            log.write_text("old log")
+            os.utime(log, (OLD, OLD))
+        row, = self.scan("--only", "agents", "--agent", "codex")
+        self.assertEqual(row["agent"], "Codex")
+        self.assertEqual(self.cli("apply", str(row["id"])).returncode, 0)
+        self.assertFalse(logs[0].exists())
+        self.assertTrue(logs[1].exists())
+
     def test_session_history_is_review_only(self):
         paths = [self.home / ".copilot/session-state", self.home / ".codex/sessions",
                  self.home / ".codex/archived_sessions", self.tmp / "Code/User/workspaceStorage/x/chatSessions",
