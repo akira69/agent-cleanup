@@ -13,7 +13,7 @@
   <a href="https://github.com/akira69/agent-cleanup/actions/workflows/test.yml"><img src="https://github.com/akira69/agent-cleanup/actions/workflows/test.yml/badge.svg" alt="Tests"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/python-3.9%2B-3776AB.svg?logo=python&logoColor=white" alt="Python 3.9+">
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20WSL-555.svg" alt="macOS, Linux and WSL">
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20WSL%20%7C%20Windows-555.svg" alt="macOS, Linux, WSL and Windows">
   <a href="https://agentskills.io"><img src="https://img.shields.io/badge/Agent%20Skills-compatible-2ea44f.svg" alt="Agent Skills compatible"></a>
 </p>
 
@@ -67,25 +67,50 @@ cp -r agent-cleanup/skills/cleanup ~/.claude/skills/     # or ~/.agents/skills/
 
 Requirements: Python 3.9+ and git, on macOS, Linux or WSL. The [GitHub CLI](https://cli.github.com) (`gh`) is optional. With it, branches that were squash-merged on GitHub show up as merged by their PR state. Without it, a content check still catches most of them.
 
-### Share one installation between Codex and VS Code
+### Choose a client
 
-From a trusted checkout on macOS, Linux or WSL, run the following command after installation and after pulling updates.
+No client is required to run `python skills/cleanup/scripts/agent_cleanup.py scan` from this checkout. To install the skill, run **one** command from a trusted checkout. Use `python3` on macOS and Linux.
+
+| Installation | Command | Destination |
+|---|---|---|
+| Copilot only | `python scripts/install_shared.py --agent copilot` | `~/.copilot/skills/cleanup` |
+| Codex only | `python scripts/install_shared.py --agent codex` | `~/.codex/skills/cleanup` |
+| [Claude Code](https://code.claude.com/docs/en/skills) | `python scripts/install_shared.py --agent claude` | `~/.claude/skills/cleanup` |
+| [Cursor](https://cursor.com/docs/context/skills) | `python scripts/install_shared.py --agent cursor` | `~/.cursor/skills/cleanup` |
+| [Gemini CLI](https://geminicli.com/docs/cli/tutorials/skills-getting-started/) | `python scripts/install_shared.py --agent gemini` | `~/.gemini/skills/cleanup` |
+| [OpenCode](https://opencode.ai/docs/skills/) | `python scripts/install_shared.py --agent opencode` | `~/.config/opencode/skills/cleanup` |
+| Selected clients | `python scripts/install_shared.py --agent claude --agent codex` | Only the named destinations |
+| All six clients | `python scripts/install_shared.py --agent all` | All six destinations, including missing ones |
+| Other compatible clients | `python scripts/install_shared.py --agent agents` | `~/.agents/skills/cleanup` |
+
+With no argument, the installer uses existing client homes among the six listed above. If none exists, choose a destination explicitly. It honors `CODEX_HOME`, `COPILOT_HOME`, [`CLAUDE_CONFIG_DIR`](https://code.claude.com/docs/en/env-vars) and `XDG_CONFIG_HOME` for OpenCode. Use absolute paths. Directory presence is only a hint. Select specific clients if old installations left folders behind.
+
+Repeat `--agent` for any subset. The installer also accepts `--agent both` for Codex and Copilot. Some clients discover skills from other clients' folders too. This setting limits where the installer writes. If you already use `~/.agents/skills/cleanup`, use `--agent agents` to maintain that shared copy. The shared folder is separate from the six client destinations.
+
+Run the same command after pulling updates. The installer checks local edits against `.cleanup-install.json` beside the skill. Identical files can be adopted. Extra files stay in place. Back up and reconcile customized files before retrying.
+
+When Codex and Copilot are selected together, Windows gets two copies without requiring symlink permission. On macOS, Linux and WSL a fresh dual installation links Copilot to Codex. Previously managed independent copies stay separate. Updating the target of a shared link affects both clients. Use `python3 scripts/install_shared.py --unlink` to remove only the Copilot link. Open a fresh chat and check for `/cleanup`.
+
+### Native Windows (experimental)
+
+Use CPython 3.13 and Git for Windows. Probe a checkout from PowerShell with `python skills/cleanup/scripts/agent_cleanup.py scan --root "$HOME\Code" --all`. Close editors and stop builds before applying. Exclusive access probes cannot detect unsaved buffers or prevent later writes. Missing worktrees, junctions and inaccessible targets are retained. Use semicolons between protection paths. The Windows Recycle Bin is outside the scan.
+
+For `archive`, use a dedicated private folder on an existing mapped SMB drive or UNC share. Check its identity and inherited access permissions before using `--move`. Use only disposable generated files. Tar does not preserve Windows ACLs or alternate data streams. The optional Windows integration test uses `AGENT_CLEANUP_TEST_SHARE` to create and remove a unique fixture folder.
+
+### Limit a scan to selected clients
+
+Installation controls which clients can find the skill. **Scan scope is separate.** Without `--agent`, the CLI scans the usual categories and skips missing client folders. Repeat `--agent` to combine clients.
 
 ```sh
-python3 scripts/install_shared.py
+python3 skills/cleanup/scripts/agent_cleanup.py scan --agent claude --all --min-size 0
+python3 skills/cleanup/scripts/agent_cleanup.py scan --agent codex --only git --all
+python3 skills/cleanup/scripts/agent_cleanup.py scan --agent claude --agent copilot --only agents --min-size 0 --all
+python3 skills/cleanup/scripts/agent_cleanup.py scan --agent all --all
 ```
 
-The installer maintains `SKILL.md` and both Python scripts in `$CODEX_HOME/skills/cleanup` (default `~/.codex/skills/cleanup`). It links [Copilot's personal skill folder](https://code.visualstudio.com/docs/agents/reference/agent-skills-reference) at `~/.copilot/skills/cleanup` to that directory. Both clients must see the same filesystem and home directory.
+Client scans include local Git worktrees, their artifacts and client storage where supported. Codex, Cursor, Conductor and Vibe Kanban use their configured worktree locations. Claude Code uses the repository's `.claude/worktrees` folder. Copilot worktrees require verified VS Code session metadata. Generic VS Code chat storage is included for review only. Gemini and OpenCode cover storage. Worktree location defines scope and does not prove who created a checkout.
 
-An identical installation can be adopted. The installer records file hashes beside the skill in `.cleanup-install.json`. It stops if a managed file differs from both the recorded and incoming versions, or if the Copilot path belongs to another installation. Back up and reconcile those files before retrying. Extra files are left alone.
-
-Open a new Copilot Chat and type `/cleanup`. Select the skill and ask for a preview only, without fetching or applying. If the suggestion is missing, reload the window and check the active chat provider, profile, skill settings and link target. Model access and terminal permissions are separate from discovery. To preview directly without replacing either client's saved plan, use a temporary state directory.
-
-```sh
-XDG_STATE_HOME="$(mktemp -d)" python3 ~/.copilot/skills/cleanup/scripts/agent_cleanup.py scan --only agents --all --min-size 0
-```
-
-To roll back Copilot discovery, run `python3 scripts/install_shared.py --unlink`. This removes only the managed link. To roll back the shared files, run the installer from a trusted previous version that includes it, or restore your backup and its matching hash record.
+`--agent all` selects all eight known scan sources, including the Conductor and Vibe Kanban worktree locations. The separate `--all` flag shows protected and skipped entries. Client scans exclude standalone branches, unknown worktrees, general archives, caches and trash. Omit `--fetch` and `--remote`. Manual pins and other clients' active sessions remain protected. For unverified Copilot CLI worktrees use an unfiltered `scan --repo PATH --only git --all` and review ownership manually.
 
 ### Worktrees and session history
 
@@ -93,7 +118,17 @@ To roll back Copilot discovery, run `python3 scripts/install_shared.py --unlink`
 
 `scan --only agents --all --min-size 0` reports session storage as **SKIP**. It measures files without reading conversations. The scanner checks Code and Code - Insiders under `~/Library/Application Support` on macOS and `$XDG_CONFIG_HOME` (default `~/.config`) on Linux. It looks for `User/workspaceStorage/*/{chatSessions,chatEditingSessions}`, empty-window chats and `User/globalStorage/github.copilot-chat`. These are local implementation details and can vary. The extension directory includes other state, so its size is an upper bound for chat history. Set `AGENT_CLEANUP_VSCODE_USER` to an additional local User directory if needed.
 
-Recent chat files mapped by a local single-folder `workspace.json` protect the checkout during scan and apply. Process working directories, Git locks, recent changes and run markers provide additional checks. Idle editors, remote sessions, multi-root workspaces and unsaved buffers may be invisible. Pin uncertain paths in both clients with `AGENT_CLEANUP_PROTECT` (colon-separated absolute paths), or place `.keep` in the folder. Keep these settings local. The clients share the last plan by default. Rescan and confirm the current IDs if another session has scanned since your preview.
+The scanner checks local VS Code and Insiders profiles for `agentSessionData/*/session.db`. It reads selected ownership and archive fields from `session_metadata` in read-only mode. It labels a worktree **VS Code Copilot** when the session's checkout and repository agree with Git registration. Opening a folder in VS Code alone does not establish ownership.
+
+| Platform | Default VS Code data folder |
+|---|---|
+| macOS | `~/Library/Application Support/Code` |
+| Windows | `%APPDATA%\Code` |
+| Linux | `$XDG_CONFIG_HOME/Code` or `~/.config/Code` |
+
+Use `scan --only git --all` to see protected worktrees. Active or uncertain session links protect the checkout and its contents. An archived session still requires normal Git checks. Worktrees discovered only through session metadata outside the requested repositories are review-only. These local databases can be missing or inaccessible. Pin any uncertain checkout with `.keep`.
+
+Recent chat files mapped by a local single-folder `workspace.json` protect the checkout during scan, apply and archive moves. If a session database or recent workspace mapping exists but cannot be read, close the writer, check access and rescan. Missing mappings, idle editors, remote sessions, multi-root workspaces and unsaved buffers may be invisible. Set `AGENT_CLEANUP_PROTECT` to absolute paths separated by semicolons on Windows or colons on macOS and Linux. Keep these settings local.
 
 ## Use
 
@@ -108,7 +143,7 @@ In your agent, type `/cleanup`, or ask something like *"my disk is full, clean u
 
 ### Without an agent
 
-The script is a standalone CLI:
+Each scan prints a plan ID (`plan_id` in JSON). Version 2 requires that ID for every apply, including a dry run. Copy it from the exact scan you reviewed. Codex and Copilot can save separate plans at the same time. Plans expire after 24 hours. Rescan after an upgrade or a change of operating system.
 
 ```sh
 S=~/.claude/skills/cleanup/scripts/agent_cleanup.py
@@ -116,9 +151,10 @@ S=~/.claude/skills/cleanup/scripts/agent_cleanup.py
 python3 $S scan                          # this repo + agent folders + caches + logs
 python3 $S scan --root ~/code --fetch    # every repo and project under ~/code
 python3 $S scan --only git --remote      # just worktrees and branches, including merged ones on origin
-python3 $S apply --recommended --dry-run # preview
-python3 $S apply 1-9 12                  # do it (plans older than 24h are refused)
-python3 $S apply --remote 14             # remote branches need --remote here too
+PLAN=REVIEWED_PLAN_ID                    # replace with the ID from your chosen scan
+python3 "$S" apply --plan "$PLAN" --recommended --dry-run
+python3 "$S" apply --plan "$PLAN" 1-9 12
+python3 "$S" apply --plan "$PLAN" --remote 14
 ```
 
 | Option | Default | |
@@ -133,6 +169,7 @@ python3 $S apply --remote 14             # remote branches need --remote here to
 | `--remote` | off | Also offer deleting merged branches on `origin` |
 | `--base` | per repo | Base branch (default: `origin/HEAD`, then `main`/`master`) |
 | `--agent-root DIR` | | Another folder where an agent keeps worktrees (also `AGENT_CLEANUP_WORKTREE_ROOTS`) |
+| `--agent NAME` | unrestricted | Repeat for codex, copilot, claude, cursor, conductor, vibe-kanban, gemini or opencode. Use `all` for all eight. |
 | `--json` | | Print the plan as JSON |
 
 ## Archive generated agent runs
@@ -167,13 +204,13 @@ python3 "$S" archive --runs "$RUNS" --destination "$DEST"
 
 Preview lists candidates. By default, `--keep 2` protects the two newest eligible runs even if both are old. Of the remainder, only runs whose newest modification is older than `--days 7` qualify. Marker files count toward that age. Seven days and two eligible runs are enforced minimums. Increase either for stricter retention.
 
-Keep private paths and expected NAS identity in local configuration. Verify the actual mount source and any project identity marker before authorizing a move. The script checks mount and directory continuity but cannot authenticate a particular NAS. Confirm the intended share is mounted and the destination directory exists on a separate volume. Moving requires `lsof` and enough temporary space for one compressed run. **The following command processes every eligible run without another prompt.** It recomputes eligibility each time.
+Keep private paths and expected NAS identity in local configuration. Verify the actual mount source and any project identity marker before authorizing a move. The script checks mount and directory continuity but cannot authenticate a particular NAS. Confirm the intended share is mounted and the destination directory exists on a separate volume. Moving requires enough temporary space for one compressed run and, outside native Windows, `lsof`. **The following command processes every eligible run without another prompt.** It recomputes eligibility each time.
 
 ```sh
 python3 "$S" archive --runs "$RUNS" --destination "$DEST" --days 7 --keep 2 --move
 ```
 
-The move checks for open files and changes, creates a dated folder per run, reads back `run.tar.gz` and compares its SHA-256 with the local package. It records the original path, archive path and digest in `receipt.json`, then rechecks the source before local removal.
+The move checks for open files and changes, creates a dated folder per run, reads back `run.tar.gz` and compares its SHA-256 with the local package. It records the original path, archive path and digest in `receipt.json`. Before local removal it rechecks the transferred package, source, protected paths, retention rules and receipt against the original digest. Keep writers stopped and the destination private throughout the move. These checks cannot lock out concurrent changes.
 
 | Result | Meaning |
 |---|---|
@@ -227,7 +264,7 @@ Left alone: open PRs, anything touched in the last `--stale-days`, branches crea
 | Agent | Worktrees | Logs and state | Built-in retention |
 |---|---|---|---|
 | Claude Code | `<repo>/.claude/worktrees/` (via `git worktree list`) | `~/.claude/projects`, `file-history`, `debug`, `shell-snapshots`, `paste-cache` | `cleanupPeriodDays` (default 30) |
-| VS Code / Copilot | Git registration, including `<repo>.worktrees/` | VS Code User storage and `$COPILOT_HOME` (default `~/.copilot`) session-state, session-store.db and logs | review only |
+| VS Code / Copilot | Git registration and local Copilot worktree metadata | VS Code User storage, agentSessionData and `$COPILOT_HOME` (default `~/.copilot`) session-state, session-store.db and logs | review only |
 | Codex | `$CODEX_HOME/worktrees` | `$CODEX_HOME/sessions`, `archived_sessions`, `log` | none |
 | Gemini CLI | | `~/.gemini/tmp` | `general.sessionRetention` (default 30d) |
 | OpenCode | | `~/.local/share/opencode/snapshot`, `log` | none; `"snapshot": false` turns snapshots off |
@@ -245,13 +282,13 @@ These rules cover `scan` and `apply`. The [archive workflow](#archive-generated-
 
 - **`scan` doesn't change your files.** It runs git with optional locks off, so it doesn't refresh the index. The merge check may leave a few loose objects that `git gc` removes later. `--fetch` updates remote-tracking refs.
 - **Deletion takes a pick.** `apply --recommended` takes REMOVE items only. NEEDS-DECISION items need their id. KEEP-ACTIVE and SKIP items are refused even by id. Remote branches need `--remote` on both scan and apply.
-- **Re-checked before acting.** `apply` re-runs the classification. A worktree with a new commit or file, an archive or backup with any change inside, a trash with new items: each is skipped. Plans older than 24 hours are refused.
+- **Re-checked before acting.** Each selected item gets a fresh check before execution. The scanner hashes changed Git files, unique ignored content, release outputs, old archives, backups, selected logs and trash contents. A large trash folder can take time to read. Use `--only` to narrow the scan. Incomplete inventories cannot authorize removal. Artifact sizes are estimates based on file lengths. Regenerable directories receive age and ownership checks.
 - **git does the removal.** `git worktree remove` without `--force`, so git itself refuses a worktree that has changes. `--force` exists for when you've decided to throw those changes away.
 - **Nothing unmerged is orphaned.** A branch with unmerged work is kept when its worktree goes. A detached worktree's commits, and a deleted branch's commits that no remote has, are saved under `refs/agent-cleanup/` first. A remote branch is deleted with a lease, so the push fails if anyone pushed to it after the scan.
 - **Unknown means hands off.** If running processes can't be listed, every worktree counts as in use. If `git status` fails, the worktree is skipped.
 - **Logged.** Each cleanup action is appended to `~/.local/state/agent-cleanup/history.jsonl`.
 
-Use `apply --dry-run` to preview cleanup commands.
+Use `apply --plan PLAN_ID --dry-run` with the same flags and IDs to preview cleanup commands. A preview cannot guarantee that a later operation will succeed.
 
 ## FAQ
 
@@ -277,7 +314,7 @@ No. Build artifacts are only offered in projects where no file was touched for `
 
 ### Can I use it without an AI agent?
 
-Yes. Keep `agent_cleanup.py` and `run_archive.py` together in the scripts directory. The CLI uses Python 3.9+ and Git. Archive moves also require `lsof`. See [Without an agent](#without-an-agent).
+Yes. Keep `agent_cleanup.py` and `run_archive.py` together in the scripts directory. The CLI uses Python 3.9+ and Git. Archive moves also require `lsof` outside native Windows. See [Without an agent](#without-an-agent).
 
 ### Does it delete branches on GitHub?
 
@@ -289,7 +326,7 @@ Only when you pass `--remote` to both `scan` and `apply`, and only branches whos
 python3 -m unittest discover -s tests -v
 ```
 
-The tests build real repositories (squash merges, dirty, deleted, detached and rebasing worktrees, ignored secrets, orphans, a remote that moves after the scan, stale artifacts, trash and agent logs) in a temp dir with a throwaway `HOME`. Archive tests cover retention, pinned and tracked files, missing mounts, checksum failures, late writes and recovery. The CI workflow targets Ubuntu and macOS.
+Tests create disposable Git repositories and VS Code metadata databases. Ubuntu, macOS and Windows run full test discovery with platform-specific skips. The macOS jobs also mount a temporary disk image to exercise archive moves. Runs containing Mac resource forks are retained. Use a metadata-preserving backup for other extended attributes or ACLs.
 
 PRs that add an agent's worktree or log location are welcome. Please include a link to where the agent documents it.
 

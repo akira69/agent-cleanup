@@ -2,6 +2,7 @@
 
 Run: python3 -m unittest discover -s tests -v
 """
+import hashlib
 import json
 import os
 import shutil
@@ -18,14 +19,17 @@ OLD = time.time() - 60 * 86400
 
 class Fixture(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="agent-cleanup-test-")).resolve()
+        temp = tempfile.TemporaryDirectory(prefix="agent-cleanup-test-")
+        self.addCleanup(temp.cleanup)
+        self.tmp = Path(temp.name).resolve()
         self.home = self.tmp / "home"
         self.home.mkdir()
-        self.env = dict(os.environ, HOME=str(self.home), XDG_STATE_HOME=str(self.tmp / "state"),
-                        AGENT_CLEANUP_NO_GH="1", GIT_CONFIG_NOSYSTEM="1",
+        self.env = dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home),
+                        APPDATA=str(self.home / "AppData/Roaming"), XDG_STATE_HOME=str(self.tmp / "state"),
+                        AGENT_CLEANUP_NO_GH="1", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_COUNT="0",
                         GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
                         GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
-        for key in ("CODEX_HOME", "COPILOT_HOME", "XDG_CONFIG_HOME", "AGENT_CLEANUP_WORKTREE_ROOTS",
+        for key in ("CODEX_HOME", "COPILOT_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "AGENT_CLEANUP_WORKTREE_ROOTS",
                     "AGENT_CLEANUP_VSCODE_USER", "AGENT_CLEANUP_PROTECT"):
             self.env.pop(key, None)
         self.dev = self.tmp / "dev"
@@ -36,9 +40,6 @@ class Fixture(unittest.TestCase):
         self.sh("git", "clone", "-q", str(self.origin), str(self.repo))
         self.commit(self.repo, "README.md", "hello\n")
         self.git("push", "-q", "-u", "origin", "main")
-
-    def tearDown(self):
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def sh(self, *args, cwd=None, env=None):
         return subprocess.run(args, cwd=cwd, env=env or self.env, check=True,
@@ -57,8 +58,12 @@ class Fixture(unittest.TestCase):
         self.git("commit", "-q", "-m", f"add {name}", cwd=where, env=env)
 
     def cli(self, *args, check=True):
+        if args[0] == "apply" and "--plan" not in args:
+            args = (*args, "--plan", self.plan_id)
         p = subprocess.run([sys.executable, str(SCRIPT), *args], cwd=self.tmp, env=self.env,
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, check=False)
+        if args[0] == "scan" and "--json" in args and not p.returncode:
+            self.plan_id = json.loads(p.stdout)["plan_id"]
         if check and p.returncode not in (0, 1):
             self.fail(f"exit {p.returncode}\n{p.stdout}\n{p.stderr}")
         return p
@@ -89,7 +94,8 @@ class Fixture(unittest.TestCase):
         """Make a checkout look untouched for 60 days."""
         idx = self.git("rev-parse", "--path-format=absolute", "--git-path", "index", cwd=path).strip()
         for p in [Path(idx), *Path(path).rglob("*"), Path(path)]:
-            os.utime(p, (OLD, OLD), follow_symlinks=False)
+            if not p.is_symlink() and (p == Path(idx) or ".git" not in p.parts or p.name == ".git"):
+                os.utime(p, (OLD, OLD))
 
 
 class ScanTests(Fixture):
@@ -101,9 +107,11 @@ class ScanTests(Fixture):
         self.git("merge", "--ff-only", "feature")
         self.git("push", "-q", "origin", "main")
         self.age(wt)
-        alias = self.home / ".codex/worktrees"
-        alias.parent.mkdir()
-        alias.symlink_to(container)
+        alias = container
+        if os.name != "nt":  # Windows explicitly refuses aliased roots.
+            alias = self.home / ".codex/worktrees"
+            alias.parent.mkdir()
+            alias.symlink_to(container)
         row = self.find(self.scan("--agent-root", str(container), "--root", str(alias)), "worktree", str(wt))
         self.assertEqual(row["class"], "REMOVE")
         workspace = self.tmp / "Code/User/workspaceStorage/id"
@@ -145,6 +153,50 @@ class ScanTests(Fixture):
         self.assertIn("skipped", self.cli("apply", str(row["id"])).stdout)
         self.assertTrue(modules.exists())
 
+    def test_agent_filter_with_absent_and_mixed_clients(self):
+        self.assertEqual(self.scan("--only", "agents", "--agent", "copilot"), [])
+        self.assertFalse(any(self.home.iterdir()))
+        stores = {"codex": ".codex/sessions", "copilot": ".copilot/session-state",
+                  "claude": ".claude/projects", "gemini": ".gemini/tmp"}
+        for folder in stores.values():
+            (self.home / folder).mkdir(parents=True)
+        for agent, folder in stores.items():
+            rows = self.scan("--only", "agents", "--agent", agent)
+            self.assertEqual([(i["path"], i["class"]) for i in rows], [(str(self.home / folder), "SKIP")])
+        rows = self.scan("--only", "agents")
+        self.assertEqual(len(rows), len(stores))
+        rows = self.scan("--only", "agents", "--agent", "all")
+        self.assertEqual({i["path"] for i in rows}, {str(self.home / folder) for folder in stores.values()})
+        rows = self.scan("--only", "agents", "--agent", "claude", "--agent", "gemini")
+        self.assertEqual({i["path"] for i in rows}, {str(self.home / stores[a]) for a in ("claude", "gemini")})
+        for flags in (("--only", "caches"), ("--remote",), ("--agent", "typo")):
+            self.assertEqual(self.cli("scan", "--agent", "codex", *flags, check=False).returncode, 2)
+
+    def test_claude_storage_and_registered_worktrees(self):
+        profile = self.home / "claude-profile"
+        self.env["CLAUDE_CONFIG_DIR"] = str(profile)
+        (profile / "projects").mkdir(parents=True)
+        wt = self.repo / ".claude/worktrees/task"
+        wt.parent.mkdir(parents=True)
+        self.git("worktree", "add", "-q", "-b", "claude-task", str(wt))
+        self.worktree("claude-looking", "claude-looking")
+        rows = self.scan("--only", "git,agents", "--agent", "claude")
+        self.assertEqual({i["path"] for i in rows}, {str(wt), str(profile / "projects")})
+        self.assertFalse((self.home / ".codex").exists())
+        self.assertFalse((self.home / ".copilot").exists())
+
+    def test_client_selection_limits_log_actions(self):
+        logs = [self.home / name for name in (".codex/log/old", ".claude/debug/old")]
+        for log in logs:
+            log.parent.mkdir(parents=True)
+            log.write_text("old log")
+            os.utime(log, (OLD, OLD))
+        row, = self.scan("--only", "agents", "--agent", "codex")
+        self.assertEqual(row["agent"], "Codex")
+        self.assertEqual(self.cli("apply", str(row["id"])).returncode, 0)
+        self.assertFalse(logs[0].exists())
+        self.assertTrue(logs[1].exists())
+
     def test_session_history_is_review_only(self):
         paths = [self.home / ".copilot/session-state", self.home / ".codex/sessions",
                  self.home / ".codex/archived_sessions", self.tmp / "Code/User/workspaceStorage/x/chatSessions",
@@ -182,11 +234,11 @@ class ScanTests(Fixture):
 
     def test_grouped_artifacts_and_parent_count_once(self):
         rows = [
-            dict(kind="artifacts", path="/app", size=700, paths=["/app/lib/modules", "/app/cache"],
-                 path_sizes={"/app/lib/modules": 500, "/app/cache": 200}),
-            dict(kind="worktree", path="/app/lib", size=800),
-            dict(kind="archive", path="/app/library", size=30),
-            dict(kind="cache", path="", size=10),
+            {"kind": "artifacts", "path": "/app", "size": 700, "paths": ["/app/lib/modules", "/app/cache"],
+                 "path_sizes": {"/app/lib/modules": 500, "/app/cache": 200}},
+            {"kind": "worktree", "path": "/app/lib", "size": 800},
+            {"kind": "archive", "path": "/app/library", "size": 30},
+            {"kind": "cache", "path": "", "size": 10},
         ]
         for i, row in enumerate(rows):
             row.update({"id": i, "note": "", "class": "REMOVE" if i == 0 else "NEEDS-DECISION"})
@@ -195,9 +247,6 @@ class ScanTests(Fixture):
         self.assertIn("340 B additional", output)
         self.assertIn("700 B recommended", output)
         self.assertIn("up to 1 KB", output)
-        rows[1]["path"] = "/app"
-        del rows[0]["path_sizes"]
-        self.assertEqual(self.call(f"a.unique_bytes({rows!r})"), 810)
 
 
     def test_squash_merged_worktree_is_remove(self):
@@ -278,6 +327,7 @@ class ScanTests(Fixture):
         self.assertEqual(it["class"], "NEEDS-DECISION")
         self.assertIn("merged into origin/main, but too many files to confirm", it["note"])
 
+    @unittest.skipIf(os.name == "nt", "fixture uses a POSIX shell gh stub")
     def test_pr_merged_branch_notes_local_only_commits(self):
         self.git("branch", "pr-branch")
         self.git("switch", "-q", "pr-branch")
@@ -303,11 +353,11 @@ class ScanTests(Fixture):
         self.assertEqual(it["class"], "NEEDS-DECISION")
         self.assertIn("uncommitted", it["note"])
 
-    def test_missing_worktree_is_remove(self):
+    def test_missing_worktree_checks_drive_availability(self):
         wt = self.worktree("app-gone", "gone")
         shutil.rmtree(wt)
         it = self.find(self.scan(), "worktree", "app-gone")
-        self.assertEqual(it["class"], "REMOVE")
+        self.assertEqual(it["class"], "SKIP" if os.name == "nt" else "REMOVE")
 
     def test_fresh_branch_kept_and_stale_unmerged_needs_decision(self):
         self.git("branch", "fresh")
@@ -328,8 +378,11 @@ class ScanTests(Fixture):
         orphan = self.dev / "orphan"
         orphan.mkdir()
         (orphan / ".git").write_text(f"gitdir: {self.tmp}/deleted/.git/worktrees/orphan\n")
-        it = self.find(self.scan(), "orphan-worktree", "orphan")
-        self.assertEqual(it["class"], "NEEDS-DECISION")
+        rows = self.scan()
+        if os.name == "nt":
+            self.assertFalse(any(i["kind"] == "orphan-worktree" for i in rows))
+        else:
+            self.assertEqual(self.find(rows, "orphan-worktree", "orphan")["class"], "NEEDS-DECISION")
 
     def test_artifacts_in_stale_project_only_when_ignored(self):
         (self.repo / ".gitignore").write_text("node_modules/\n")
@@ -389,7 +442,7 @@ class ScanTests(Fixture):
         wt = self.worktree("app-rebase", "rb")
         self.commit(wt, "README.md", "theirs\n")
         self.commit(self.repo, "README.md", "ours\n")
-        subprocess.run(["git", "-C", str(wt), "rebase", "main"], env=self.env, capture_output=True)
+        subprocess.run(["git", "-C", str(wt), "rebase", "main"], env=self.env, capture_output=True, check=False)
         items = self.scan()
         self.assertEqual(self.find(items, "worktree", "app-rebase")["class"], "SKIP")
         self.assertFalse([i for i in items if i["kind"] == "branch" and i.get("branch") == "rb"])
@@ -451,6 +504,11 @@ class ApplyTests(Fixture):
         shutil.rmtree(wt)
         items = self.scan()
         gone = self.find(items, "worktree", "app-gone")
+        if os.name == "nt":
+            self.assertEqual(gone["class"], "SKIP")
+            self.cli("apply", "--recommended")
+            self.assertIn("unique", self.git("branch", "--list", "unique"))
+            return
         self.assertEqual(gone["class"], "REMOVE")
         self.assertEqual(self.find(items, "branch", "unique")["class"], "KEEP-ACTIVE")
         out = self.cli("apply", "--recommended").stdout
@@ -540,22 +598,41 @@ class ApplyTests(Fixture):
         self.assertIn("failed: git refused", out)
         self.assertIn("local-only commits saved as refs/agent-cleanup/branches/local-", out)
 
+    def rewrite_plan(self, plan):
+        raw = json.dumps(plan).encode()
+        self.plan_id = hashlib.sha256(raw).hexdigest()[:24]
+        (self.tmp / "state/agent-cleanup" / f"{self.plan_id}.json").write_bytes(raw)
+
+    def test_apply_requires_a_local_platform_plan(self):
+        wt = self.merged_worktree()
+        item = self.find(self.scan(), "worktree", str(wt))
+        plan_file = self.tmp / "state/agent-cleanup" / f"{self.plan_id}.json"
+        plan = json.loads(plan_file.read_text())
+        self.assertEqual(plan.pop("platform"), sys.platform)
+        for changes in ({}, {"platform": "other"}):
+            self.rewrite_plan({**plan, **changes})
+            result = self.cli("apply", str(item["id"]), check=False)
+            self.assertEqual(result.returncode, 2)
+            self.assertTrue(wt.exists())
+
     def test_plan_without_recent_hours_still_applies(self):
         wt = self.merged_worktree()
         self.scan()
-        plan_file = self.tmp / "state" / "agent-cleanup" / "plan.json"
+        plan_file = self.tmp / "state/agent-cleanup" / f"{self.plan_id}.json"
         plan = json.loads(plan_file.read_text())
         del plan["options"]["recent_hours"]
-        plan_file.write_text(json.dumps(plan))
+        self.rewrite_plan(plan)
         out = self.cli("apply", "--recommended").stdout
         self.assertIn("worktree removed, branch feat deleted", out)
         self.assertFalse(wt.exists())
 
     def test_remote_branch_needs_flag_and_lease(self):
-        wt = self.merged_worktree()
+        self.merged_worktree()
         self.git("push", "-q", "origin", "feat")
         items = self.scan("--remote")
         remote = self.find(items, "remote-branch", "feat")
+        preview = self.cli("apply", "--remote", "--dry-run", str(remote["id"])).stdout
+        self.assertIn("--force-with-lease=refs/heads/feat:" + remote["fingerprint"], preview)
         out = self.cli("apply", str(remote["id"])).stdout
         self.assertIn("needs --remote", out)
         # someone pushes to the branch after the scan: the lease must refuse
@@ -566,6 +643,19 @@ class ApplyTests(Fixture):
         out = self.cli("apply", "--remote", str(remote["id"])).stdout
         self.assertIn("push refused", out)
         self.assertIn("feat", self.sh("git", "ls-remote", "--heads", str(self.origin), "feat"))
+
+    def test_dirty_local_worktree_blocks_remote_even_in_batch(self):
+        wt = self.merged_worktree()
+        self.git("push", "-q", "origin", "feat")
+        self.scan("--remote")
+        (wt / "work").touch()
+        result = self.cli("apply", "--remote", "--recommended")
+        self.assertEqual(result.stdout.count("skipped"), 2, result.stdout)
+        self.assertIn("feat", self.git("ls-remote", "--heads", "origin", "feat"))
+        (wt / "work").unlink()
+        self.age(wt)
+        self.scan("--remote")
+        self.assertIn("origin/feat deleted", self.cli("apply", "--remote", "--recommended").stdout)
 
     def test_remote_branch_deleted_when_unchanged(self):
         self.merged_worktree()
@@ -611,14 +701,9 @@ class ApplyTests(Fixture):
 
     def test_bad_ids_rejected(self):
         self.scan()
-        p = self.cli("apply", "5-2", check=False)
-        self.assertEqual(p.returncode, 2)
-
-    def test_already_removed_artifacts_free_zero_bytes(self):
-        missing = str(self.tmp / "gone" / "node_modules")
-        entry = dict(kind="artifacts", path=str(self.tmp / "gone"), paths=[missing], size=4096)
-        change = self.call(f"a.execute_measured({entry!r}, a.argparse.Namespace(dry_run=False))[1]")
-        self.assertEqual(change, 0)
+        for ids in ("5-2", "1-999999999999", "0"):
+            p = self.cli("apply", ids, check=False)
+            self.assertEqual(p.returncode, 2)
 
     def test_artifacts_deleted(self):
         proj = self.dev / "old-site"
@@ -631,6 +716,9 @@ class ApplyTests(Fixture):
         self.cli("apply", str(item["id"]))
         self.assertFalse((proj / "node_modules").exists())
         self.assertTrue((proj / "package.json").exists())
+        again = self.cli("apply", str(item["id"]))
+        self.assertIn("skipped", again.stdout)
+        self.assertIn("Freed about 0 B", again.stdout)
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@
 
   scan   Read-only. Finds git worktrees, branches, build artifacts, archives
          and backups, package caches and agent session logs. Classifies each
-         one and saves a numbered plan.
+         one and saves a numbered plan. Pass its ID to apply --plan ID.
   apply  Re-checks the chosen plan items and acts only on those whose state
          has not changed since the scan. Never force-removes a worktree unless
          --force is given, and never touches origin unless --remote is given.
@@ -30,17 +30,25 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
-VERSION = "1.1.0"
+import run_archive
+
+if os.name == "nt":
+    from run_archive import reparse, windows_idle
+
+VERSION = "2.1.0"
 HOME = Path.home()
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local" / "state") / "agent-cleanup"
-PLAN_FILE = STATE_DIR / "plan.json"
 LOG_FILE = STATE_DIR / "history.jsonl"
 PLAN_MAX_AGE_HOURS = 24
 NOW = time.time()
@@ -54,12 +62,17 @@ LONG_LIVED = re.compile(r"^(main|master|trunk|develop|development|dev|staging|st
 # Where agents keep isolated checkouts outside the repo. Worktrees inside a repo
 # (Claude Code's .claude/worktrees, .worktrees) come from `git worktree list`.
 # Extra roots: --agent-root or AGENT_CLEANUP_WORKTREE_ROOTS (os.pathsep-separated).
-AGENT_WORKTREE_ROOTS = [
-    "$CODEX_HOME/worktrees",              # Codex app
-    "~/.cursor/worktrees",                # Cursor parallel agents
-    "~/conductor/workspaces",             # Conductor
-    "/var/tmp/vibe-kanban/worktrees",     # Vibe Kanban (Linux default)
-]
+AGENT_WORKTREE_ROOTS = {
+    "codex": "$CODEX_HOME/worktrees",
+    "cursor": "~/.cursor/worktrees",
+    "conductor": "~/conductor/workspaces",
+    "vibe-kanban": "/var/tmp/vibe-kanban/worktrees",
+}
+AGENT_LABELS = {
+    "codex": {"Codex"}, "claude": {"Claude Code"}, "gemini": {"Gemini CLI"}, "opencode": {"OpenCode"},
+    "copilot": {"Copilot CLI", "VS Code", "VS Code Copilot", "VS Code agent sessions"},
+}
+CLIENTS = sorted(AGENT_LABELS.keys() | AGENT_WORKTREE_ROOTS.keys())
 IN_REPO_WORKTREE_DIRS = (".claude/worktrees", ".worktrees")
 
 # Agent logs, pruned by age. Each entry: agent, directory, what it holds, the
@@ -68,38 +81,36 @@ IN_REPO_WORKTREE_DIRS = (".claude/worktrees", ".worktrees")
 # directory; "!" entries are excluded), "dirs" deletes whole subdirectories whose
 # newest file is older than --keep-days.
 AGENT_DATA = [
-    ("Claude Code", "~/.claude/file-history", "file checkpoints", "cleanupPeriodDays", ["*"]),
-    ("Claude Code", "~/.claude/debug", "debug logs", "cleanupPeriodDays", ["*"]),
-    ("Claude Code", "~/.claude/shell-snapshots", "shell snapshots", "cleanupPeriodDays", ["*"]),
-    ("Claude Code", "~/.claude/paste-cache", "pasted content", "cleanupPeriodDays", ["*"]),
+    ("Claude Code", "$CLAUDE_CONFIG_DIR/file-history", "file checkpoints", "cleanupPeriodDays", ["*"]),
+    ("Claude Code", "$CLAUDE_CONFIG_DIR/debug", "debug logs", "cleanupPeriodDays", ["*"]),
+    ("Claude Code", "$CLAUDE_CONFIG_DIR/shell-snapshots", "shell snapshots", "cleanupPeriodDays", ["*"]),
+    ("Claude Code", "$CLAUDE_CONFIG_DIR/paste-cache", "pasted content", "cleanupPeriodDays", ["*"]),
     ("Codex", "$CODEX_HOME/log", "logs", "none built in", ["*"]),
     ("OpenCode", "~/.local/share/opencode/snapshot", "undo snapshots per project",
      'none built in; "snapshot": false disables them', "dirs"),
     ("OpenCode", "~/.local/share/opencode/log", "logs", "none built in", ["*"]),
 ]
 
-# Directories an install or build recreates exactly: REMOVE in a stale project.
-REGENERABLE = {
-    "node_modules", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".angular",
-    ".expo", ".tox", ".nox", ".pytest_cache", ".mypy_cache", ".ruff_cache", "target", ".gradle",
-    ".terraform", "test-results", "playwright-report", ".playwright-mcp", ".dart_tool", "DerivedData",
-}
-# Output that may hold a release, an export or hand-installed packages: NEEDS-DECISION.
-BUILD_OUTPUT = {"build", "dist", "out", "coverage", ".output", ".venv", "venv"}
-ARTIFACT_DIRS = REGENERABLE | BUILD_OUTPUT
 # Outside git there is no ignore check, so only unambiguous names qualify.
 UNAMBIGUOUS = {
     "node_modules", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".angular",
     ".tox", ".nox", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".gradle", ".dart_tool",
 }
+# Directories an install or build recreates exactly: REMOVE in a stale project.
+REGENERABLE = UNAMBIGUOUS | {
+    ".expo", "target", ".terraform", "test-results", "playwright-report", ".playwright-mcp", "DerivedData",
+}
+# Output that may hold a release, an export or hand-installed packages: NEEDS-DECISION.
+BUILD_OUTPUT = {"build", "dist", "out", "coverage", ".output", ".venv", "venv"}
+ARTIFACT_DIRS = REGENERABLE | BUILD_OUTPUT
 # Ignored files that a merged worktree may lose without anyone missing them.
-DISPOSABLE_NAMES = ARTIFACT_DIRS | {"__pycache__", ".DS_Store", "Thumbs.db", ".eslintcache", ".cache",
-                                    "next-env.d.ts", ".astro", ".vite"}
+DISPOSABLE_NAMES = REGENERABLE | {"__pycache__", ".DS_Store", "Thumbs.db", ".eslintcache", ".cache",
+                                  "next-env.d.ts", ".astro", ".vite"}
 DISPOSABLE_SUFFIXES = (".pyc", ".pyo", ".tsbuildinfo", ".log", ".egg-info")
 DISPOSABLE_PATHS = (".husky/_",)  # husky regenerates its hook shims on install
 ARCHIVE_RE = re.compile(
-    r"\.(zip|tar|tgz|tbz2?|txz|tar\.(gz|bz2|xz|zst)|7z|rar|dump|sql|sql\.gz|bak|orig|old)$", re.I)
-BACKUP_DIR_RE = re.compile(r"(^|[-_.])(bak|backup|backups|old|orig)([-_.]|$)", re.I)
+    r"\.(zip|tar|tgz|tbz2?|txz|tar\.(gz|bz2|xz|zst)|7z|rar|dump|sql|sql\.gz|bak|orig|old)$", re.IGNORECASE)
+BACKUP_DIR_RE = re.compile(r"(^|[-_.])(bak|backup|backups|old|orig)([-_.]|$)", re.IGNORECASE)
 # Never walked into while looking for repos, archives and backups.
 WALK_SKIP = ARTIFACT_DIRS | {".git", "Library", "Applications", "snap", ".Trash"}
 REMOVABLE_MEDIA = ("/media/", "/run/media/", "/mnt/", "/Volumes/")
@@ -111,11 +122,11 @@ except ValueError:
 
 # (name, command that prints the cache dir, fallback dir, prune command, note)
 CACHES = [
-    ("npm", ["npm", "config", "get", "cache"], "~/.npm", ["npm", "cache", "clean", "--force"], ""),
+    ("npm", ["npm", "config", "get", "cache"], None, ["npm", "cache", "clean", "--force"], ""),
     ("pnpm", ["pnpm", "store", "path"], None, ["pnpm", "store", "prune"],
      "prunes only packages no project references"),
     ("yarn", ["yarn", "cache", "dir"], None, ["yarn", "cache", "clean"], ""),
-    ("bun", None, "~/.bun/install/cache", ["bun", "pm", "cache", "rm"], ""),
+    ("bun", ["bun", "pm", "cache"], None, ["bun", "pm", "cache", "rm"], ""),
     ("pip", ["pip3", "cache", "dir"], None, ["pip3", "cache", "purge"], ""),
     ("uv", ["uv", "cache", "dir"], None, ["uv", "cache", "prune"], "prunes only unused entries"),
     ("go build", ["go", "env", "GOCACHE"], None, ["go", "clean", "-cache"], ""),
@@ -129,12 +140,14 @@ CACHES = [
 
 def expand(p: str) -> Path:
     codex_home = os.environ.get("CODEX_HOME") or str(HOME / ".codex")
-    return Path(os.path.expanduser(p.replace("$CODEX_HOME", codex_home)))
+    claude_home = os.environ.get("CLAUDE_CONFIG_DIR") or str(HOME / ".claude")
+    return Path(p.replace("$CODEX_HOME", codex_home).replace("$CLAUDE_CONFIG_DIR", claude_home)).expanduser()
 
 
 def run(args, cwd=None, timeout=120):
     try:
-        return subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+        return subprocess.run(args, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout, check=False,
                               stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -151,6 +164,16 @@ def git_ok(repo, *args) -> bool:
     return bool(p) and p.returncode == 0
 
 
+def walk_tree(path, **kwargs):
+    """os.walk follows Windows junctions even with followlinks disabled."""
+    if os.name == "nt" and os.path.lexists(path) and reparse(Path(path)):
+        return
+    for root, dirs, files in os.walk(path, **kwargs):
+        if os.name == "nt":
+            dirs[:] = [d for d in dirs if not reparse(Path(root, d))]
+        yield root, dirs, files
+
+
 def du(path) -> int:
     """Bytes on disk under path (0 when missing)."""
     path = Path(path)
@@ -158,14 +181,14 @@ def du(path) -> int:
         return 0
     if path.is_symlink() or path.is_file():
         return path.lstat().st_size
-    p = run(["du", "-sk", str(path)], timeout=900)
+    p = None if os.name == "nt" else run(["du", "-sk", str(path)], timeout=900)
     if p and p.stdout.split():
         try:
             return int(p.stdout.split()[0]) * 1024
         except ValueError:
             pass
     total = 0
-    for root, _dirs, files in os.walk(path):
+    for root, _dirs, files in walk_tree(path):
         for f in files:
             try:
                 total += os.lstat(os.path.join(root, f)).st_size
@@ -183,7 +206,7 @@ def human(n: int) -> str:
 
 
 def parse_size(s: str) -> int:
-    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([KMGT]?)B?", s.strip(), re.I)
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([KMGT]?)B?", s.strip(), re.IGNORECASE)
     if not m:
         raise argparse.ArgumentTypeError(f"bad size: {s}")
     return int(float(m.group(1)) * 1024 ** "_KMGT".index(m.group(2).upper() or "_"))
@@ -196,28 +219,40 @@ def short(p) -> str:
 
 
 def day(ts: float) -> str:
-    return dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+    return dt.datetime.fromtimestamp(ts, dt.timezone.utc).astimezone().date().isoformat()
 
 
-def tree_stamp(path: Path, skip=frozenset(), limit=TREE_LIMIT):
+def raise_walk_error(error):
+    raise error
+
+
+def tree_stamp(path: Path, skip=frozenset(), limit=TREE_LIMIT, *, inventory=None):
     """(newest mtime, entry count, complete) over a whole tree, not entering .git or `skip` names."""
     try:
         newest = path.lstat().st_mtime
     except OSError:
-        return 0.0, 0, True
+        return 0.0, 0, False
     if path.is_symlink() or not path.is_dir():
         return newest, 1, True
     count = 0
-    for root, dirs, files in os.walk(path):
-        dirs[:] = [d for d in dirs if d != ".git" and d not in skip]
-        for n in dirs + files:
-            try:
-                newest = max(newest, os.lstat(os.path.join(root, n)).st_mtime)
-            except OSError:
-                pass
-            count += 1
-            if count > limit:
+    total = 0
+    try:
+        for root, dirs, files in walk_tree(path, onerror=raise_walk_error):
+            if inventory is not None and (MARKERS.intersection(dirs + files) or ".git" in dirs + files):
                 return newest, count, False
+            dirs[:] = [d for d in dirs if d != ".git" and d not in skip]
+            for n in dirs + files:
+                info = os.lstat(os.path.join(root, n))
+                newest = max(newest, info.st_mtime)
+                if inventory is not None and not stat.S_ISDIR(info.st_mode):
+                    total += info.st_size
+                count += 1
+                if count > limit:
+                    return newest, count, False
+    except OSError:
+        return newest, count, False
+    if inventory is not None:
+        inventory[str(path)] = total
     return newest, count, True
 
 
@@ -225,8 +260,8 @@ def work_stamp(path: Path, limit=TREE_LIMIT):
     """(newest file mtime, complete) over a checkout, ignoring disposable output and folder mtimes,
     so an install, build or husky refresh doesn't count as someone working in it."""
     newest, count = 0.0, 0
-    for root, dirs, files in os.walk(path):
-        rel = os.path.relpath(root, path)
+    for root, dirs, files in walk_tree(path):
+        rel = Path(os.path.relpath(root, path)).as_posix()
         rel = "" if rel == "." else rel + "/"
         dirs[:] = [d for d in dirs if d != ".git" and not disposable(rel + d)]
         for n in files:
@@ -244,6 +279,8 @@ def work_stamp(path: Path, limit=TREE_LIMIT):
 
 def process_cwds():
     """Working directories of every process we can see, or None if they can't be listed."""
+    if os.name == "nt":
+        return []  # Windows probes individual targets at apply time.
     cwds = set()
     if Path("/proc").is_dir():
         for d in os.listdir("/proc"):
@@ -264,7 +301,7 @@ def in_use(path: str, cwds) -> bool:
     if cwds is None:
         return True
     real = os.path.realpath(path)
-    return any(c in (path, real) or c.startswith(path + os.sep) or c.startswith(real + os.sep)
+    return any(c in (path, real) or c.startswith((path + os.sep, real + os.sep))
                for c in cwds)
 
 
@@ -273,6 +310,8 @@ def drive_unmounted(path: str) -> bool:
 
     Mounted means some existing ancestor below the media root is a mount point.
     """
+    if os.name == "nt":
+        return True  # Missing checkouts may be disconnected or inaccessible.
     prefix = next((m for m in REMOVABLE_MEDIA if path.startswith(m)), None)
     if not prefix:
         return False
@@ -307,10 +346,14 @@ def safe_rmtree(path: Path):
         shutil.rmtree(path, onerror=onerror)
 
 
+def item_key(kind, path, repo="", branch=""):
+    return "|".join([kind, str(path), str(repo), branch])
+
+
 def item(kind, cls, path, note, size=0, **extra):
     d = {"kind": kind, "class": cls, "path": str(path) if path else "", "note": note, "size": size}
     d.update(extra)
-    d["key"] = "|".join([kind, d["path"], d.get("repo", ""), d.get("branch", "")])
+    d["key"] = item_key(kind, d["path"], d.get("repo", ""), d.get("branch", ""))
     return d
 
 
@@ -351,7 +394,7 @@ def worktrees(repo):
     wts, cur = [], None
     for line in out.splitlines() + [""]:
         if line.startswith("worktree "):
-            cur = {"path": line[9:], "head": "", "branch": "", "locked": False, "bare": False}
+            cur = {"path": str(Path(line[9:])), "head": "", "branch": "", "locked": False, "bare": False}
         elif cur is None:
             continue
         elif line.startswith("HEAD "):
@@ -380,10 +423,56 @@ def rebasing_branch(path):
 
 def disposable(rel: str) -> bool:
     rel = rel.rstrip("/")
-    parts = rel.split("/")
-    return (any(p in DISPOSABLE_NAMES for p in parts) or rel.endswith(DISPOSABLE_SUFFIXES)
-            or any(rel == d or rel.endswith("/" + d) or rel.startswith(d + "/") or f"/{d}/" in rel
-                   for d in DISPOSABLE_PATHS))
+    for part in rel.split("/"):  # The enclosing artifact owns its contents, including logs.
+        if part in BUILD_OUTPUT:
+            return False
+        if part in DISPOSABLE_NAMES:
+            return True
+    return rel.endswith(DISPOSABLE_SUFFIXES) or any(f"/{d}/" in f"/{rel}/" for d in DISPOSABLE_PATHS)
+
+
+def worktree_state(path):
+    """Hash Git's index object IDs and the actual bytes of every non-disposable change."""
+    dirty, kept, state = 0, [], hashlib.sha256()
+    try:
+        # NUL delimiters preserve arbitrary names. Disabling renames gives one path per record.
+        status = subprocess.run(["git", "-C", path, "status", "--porcelain=v2", "-z", "--no-renames",
+                                 "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"],
+                                capture_output=True, stdin=subprocess.DEVNULL, check=True, timeout=120)
+        # Git can warn about unreadable directories and still exit successfully.
+        if status.stderr or (status.stdout and not status.stdout.endswith(b"\0")):
+            raise ValueError
+        for record in status.stdout.split(b"\0"):
+            if not record:
+                continue
+            if record.startswith(b"! "):
+                name = os.fsdecode(record[2:])
+                if disposable(name):
+                    continue
+                kept.append(ascii(name)[1:-1])
+            elif record.startswith(b"? "):
+                name = os.fsdecode(record[2:])
+                dirty += 1
+                if name.endswith("/"):  # Nested repository.
+                    raise ValueError
+            elif record.startswith(b"1 "):
+                _, _, sub, _, _, mode, _, _, raw = record.split(b" ", 8)
+                if sub != b"N...":
+                    raise ValueError
+                dirty += 1
+                if mode == b"000000":  # Deleted in the index or worktree.
+                    state.update(record + b"\0")
+                    continue
+                name = os.fsdecode(raw)
+            else:
+                raise ValueError  # Unmerged index or unsupported record.
+            stamp = deep_fingerprint(Path(path, name))
+            if not stamp:
+                raise ValueError
+            state.update(record + b"\0" + stamp[1].encode())
+        return dirty, kept, state.hexdigest()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None, [], ""
 
 
 class RepoScan:
@@ -434,7 +523,7 @@ class RepoScan:
             return "KEEP-ACTIVE", "tracks a live remote branch; no commits beyond base"
         return "REMOVE", f"merged into {self.base_ref}"
 
-    def classify(self, kind, br, path, head, dirty, kept, locked, main_wt):
+    def classify(self, kind, br, path, head, locked, main_wt):
         """kept: ignored files git would delete that don't look regenerable."""
         state, num, oid = self.prs.get(br, ("", "", "")) if br else ("", "", "")
         last = float(git(self.repo, "log", "-1", "--format=%ct", head) or 0)
@@ -448,6 +537,9 @@ class RepoScan:
         pr = f"PR #{num} {state.lower()}" if num else "no PR"
         stale = self.opts.stale_days
 
+        dirty, kept, fingerprint = 0, [], ""
+        if path and path != main_wt and not locked:
+            dirty, kept, fingerprint = worktree_state(path)
         if path == main_wt or br == self.base:
             cls, note = "SKIP", "main checkout / base branch"
         elif br and LONG_LIVED.match(br):
@@ -457,12 +549,12 @@ class RepoScan:
         elif path and in_use(path, self.cwds):
             cls, note = "SKIP", "in use (a process is running inside it)"
         elif dirty is None:
-            cls, note = "SKIP", "git status failed; check it by hand"
+            cls, note = "SKIP", "cannot verify git status or changed files; check by hand"
         elif dirty:
             cls, note = "NEEDS-DECISION", f"{dirty} uncommitted path(s), {pr}"
         elif kept:
             shown = ", ".join(kept[:3]) + (", ..." if len(kept) > 3 else "")
-            cls, note = "NEEDS-DECISION", f"{len(kept)} ignored file(s) removal would delete: {shown}"
+            cls, note = "NEEDS-DECISION", f"{len(kept)} ignored path(s) removal would delete: {shown}"
         elif state == "OPEN":
             cls, note = "KEEP-ACTIVE", f"PR #{num} open"
         else:
@@ -491,17 +583,24 @@ class RepoScan:
             n = "local-only commits (count unknown)" if unpushed == "?" else f"{unpushed} local-only commit(s)"
             note += f"; {n} saved under refs/agent-cleanup/ on delete"
         return item(kind, cls, path, note, repo=str(self.repo), branch=br or "", head=head,
-                    fingerprint=f"{head}:{dirty}:{len(kept)}", last_commit=day(last) if last else "")
+                    fingerprint=f"{head}:{fingerprint}", last_commit=day(last) if last else "")
 
-    def scan(self):
+    def scan(self, only_key=None, scope=None):
         if not self.base_tree:
             return [item("repo", "SKIP", self.repo, f"no base branch '{self.base}' found",
                          repo=str(self.repo))]
         out, taken = [], set()  # taken: branches handled with their worktree
         wts = worktrees(self.repo)
         main_wt = wts[0]["path"] if wts else str(self.repo)
+        # Branch rechecks still need all checkout and rebase reservations.
+        branch_only = only_key and only_key.startswith("branch|")
         for wt in wts:
             path, br = wt["path"], wt["branch"]
+            if scope and (not os.path.isdir(path) or not scope(Path(path), self.repo)):
+                continue
+            if only_key and only_key.startswith("worktree|") and only_key not in (
+                    item_key("worktree", path, self.repo, br), item_key("worktree", path, self.repo)):
+                continue
             if wt["bare"]:
                 taken.add(br)
                 continue
@@ -528,21 +627,20 @@ class RepoScan:
                 out.append(item("worktree", "SKIP", path, f"rebase of {rebasing} in progress",
                                 repo=str(self.repo), branch=br))
                 continue
-            p = run(["git", "-C", path, "status", "--porcelain", "--ignored"])
-            dirty, kept = None, []
-            if p and p.returncode == 0:
-                lines = p.stdout.splitlines()
-                dirty = sum(1 for line in lines if not line.startswith("!! "))
-                kept = [line[3:] for line in lines if line.startswith("!! ") and not disposable(line[3:])]
-            out.append(self.classify("worktree", br, path, wt["head"], dirty, kept, wt["locked"], main_wt))
-        refs = git(self.repo, "for-each-ref", "--format=%(refname:short)%09%(objectname)",
-                   "refs/heads") or ""
+            if not branch_only:
+                out.append(self.classify("worktree", br, path, wt["head"], wt["locked"], main_wt))
+        refs = ""
+        if not scope and (not only_key or branch_only):
+            refs = git(self.repo, "for-each-ref", "--format=%(refname:short)%09%(objectname)",
+                       "refs/heads") or ""
         for line in refs.splitlines():
             br, head = line.split("\t")
-            if br not in taken:
-                out.append(self.classify("branch", br, "", head, 0, [], False, main_wt))
+            if br not in taken and (not only_key or only_key == item_key("branch", "", self.repo, br)):
+                out.append(self.classify("branch", br, "", head, False, main_wt))
+        if only_key:
+            out = [row for row in out if row["key"] == only_key]
         protect_items(out, self.pins)
-        if self.opts.remote:
+        if self.opts.remote and not only_key:
             out += self.remote_items(out)
         return out
 
@@ -556,10 +654,11 @@ class RepoScan:
             sha = git(self.repo, "rev-parse", "-q", "--verify", f"refs/remotes/origin/{br}")
             if not sha:
                 continue
-            state, num, oid = self.prs.get(br, ("", "", ""))
+            state, _, oid = self.prs.get(br, ("", "", ""))
             if (state == "MERGED" and oid == sha) or self.content_merged(sha):
                 out.append(item("remote-branch", "REMOVE", "", f"origin/{br} is merged",
-                                repo=str(self.repo), branch=br, fingerprint=sha))
+                                repo=str(self.repo), branch=br, fingerprint=sha,
+                                local_key=it["key"], local_fingerprint=it["fingerprint"]))
         return out
 
 
@@ -576,14 +675,15 @@ def main_repo_of(path: Path):
 
 def owned_checkout(path, repo):
     return (not path.is_symlink() and (path / ".git").exists()
-            and git(path, "rev-parse", "--show-toplevel") == str(path)
+            and not (os.name == "nt" and reparse(path))
+            and (top := git(path, "rev-parse", "--show-toplevel")) and Path(top) == path
             and main_repo_of(path) == repo)
 
 
 def gitdir_target(dotgit: Path):
     """For a linked worktree's .git file: the admin dir it points to."""
     try:
-        text = dotgit.read_text(errors="replace").strip()
+        text = dotgit.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         return None
     if not text.startswith("gitdir:"):
@@ -610,7 +710,7 @@ def is_orphan(d: Path) -> bool:
 def walk(root: Path, depth: int):
     """Yield (dirpath, dirnames, filenames) to `depth`, skipping WALK_SKIP and dot dirs."""
     root_depth = len(root.parts)
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in walk_tree(root):
         d = Path(dirpath)
         keep = []
         for n in dirnames:
@@ -660,9 +760,41 @@ def discover(roots, agent_roots, depth):
     return sorted(repos), sorted(set(orphans)), sorted(set(candidates))
 
 
-def deep_fingerprint(p: Path):
-    newest, count, _ = tree_stamp(p)
-    return newest, f"{int(newest)}:{count}"
+def deep_fingerprint(p: Path, *, inventory=None):
+    """Only complete, stable inventories can authorize deleting unique data."""
+    digest = hashlib.sha256()
+    newest = 0
+    stack = [p]
+    count = 0
+    total = 0
+    try:
+        while stack:
+            current = stack.pop()
+            count += 1
+            if count > TREE_LIMIT or (os.name == "nt" and reparse(current)):
+                return None
+            if inventory is not None and (current.name in MARKERS or current.name == ".git"):
+                return None
+            info = current.lstat()
+            newest = max(newest, info.st_mtime)
+            digest.update(os.fsencode(current.relative_to(p)) + b"\0")
+            digest.update(f"{info.st_mode}:{info.st_size}:{info.st_mtime_ns}:{info.st_ino}\0".encode())
+            if stat.S_ISDIR(info.st_mode):
+                stack.extend(sorted(current.iterdir()))
+            elif stat.S_ISREG(info.st_mode):
+                total += info.st_size
+                digest.update(run_archive.digest(current).encode())
+            else:
+                return None
+    except OSError:
+        return None
+    if inventory is not None:
+        inventory[str(p)] = total
+    return newest, digest.hexdigest()
+
+
+def in_checkout(path):
+    return any(os.path.lexists(folder / ".git") for folder in (path, *path.parents))
 
 
 def orphan_items(orphans, cwds):
@@ -670,7 +802,10 @@ def orphan_items(orphans, cwds):
     for d in orphans:
         if in_use(str(d), cwds):
             continue
-        _, fp = deep_fingerprint(d)
+        stamp = deep_fingerprint(d)
+        if not stamp:
+            continue
+        _, fp = stamp
         out.append(item("orphan-worktree", "NEEDS-DECISION", d,
                         "worktree whose repository is gone; any changes in it exist nowhere else",
                         fingerprint=fp))
@@ -682,11 +817,16 @@ def candidate_items(candidates, opts, cwds):
     for p in candidates:
         if not (p.exists() or p.is_symlink()) or (p.is_dir() and in_use(str(p), cwds)):
             continue
-        newest, fp = deep_fingerprint(p)
+        if NOW - p.lstat().st_mtime < opts.stale_days * DAY:
+            continue
+        if in_checkout(p.parent) and git(p.parent, "--literal-pathspecs", "ls-files", "--", p.name) != "":
+            continue
+        stamp = deep_fingerprint(p)
+        if not stamp:
+            continue
+        newest, fp = stamp
         if NOW - newest < opts.stale_days * DAY:
             continue
-        if main_repo_of(p.parent) and git(p.parent, "ls-files", "--", p.name):
-            continue  # tracked in git: part of the project, not a leftover
         kind = "backup" if p.is_dir() else "archive"
         note = f"untouched since {day(newest)}"
         if (p / ".git").exists():
@@ -699,7 +839,7 @@ def artifact_dirs(project: Path, is_git: bool):
     """Regenerable and build-output dirs inside a project."""
     found = []
     root_depth = len(project.parts)
-    for dirpath, dirnames, _ in os.walk(project):
+    for dirpath, dirnames, _ in walk_tree(project):
         d = Path(dirpath)
         keep = []
         for n in dirnames:
@@ -724,7 +864,8 @@ def is_artifact(project, p: Path, name, is_git) -> bool:
         return False
     if is_git:
         rel = os.path.relpath(p, project)
-        return git_ok(project, "check-ignore", "-q", rel) and git(project, "ls-files", "--", rel) == ""
+        return (git_ok(project, "check-ignore", "-q", "--", rel)
+                and git(project, "--literal-pathspecs", "ls-files", "--", rel) == "")
     return name in UNAMBIGUOUS or name in ("venv", ".venv", "target")
 
 
@@ -742,14 +883,26 @@ def project_touched(project: Path, is_git: bool):
 
 
 def artifact_items(project: Path, is_git: bool, opts, cwds):
+    if not is_git and in_checkout(project):
+        return []
     touched = project_touched(project, is_git)
     if touched is None or NOW - touched < opts.stale_days * DAY or in_use(str(project), cwds):
         return []
     out = []
     dirs = []
+    sizes = {}
+    outputs = {}
     for path in artifact_dirs(project, is_git):
-        newest, _, complete = tree_stamp(path)
-        if complete and NOW - newest >= opts.stale_days * DAY:
+        if path.name in BUILD_OUTPUT:
+            stamp = deep_fingerprint(path, inventory=sizes)
+            if not stamp:
+                continue
+            newest, outputs[path] = stamp
+        else:
+            newest, _, complete = tree_stamp(path, inventory=sizes)
+            if not complete:
+                continue
+        if NOW - newest >= opts.stale_days * DAY:
             dirs.append(path)
     for kind, cls, names, why in (
             ("artifacts", "REMOVE", REGENERABLE, "the next install or build recreates them"),
@@ -759,34 +912,47 @@ def artifact_items(project: Path, is_git: bool, opts, cwds):
             listed = ", ".join(sorted({p.name for p in mine}))
             out.append(item(kind, cls, project, f"{listed} in a project untouched since {day(touched)}; {why}",
                             paths=[str(p) for p in mine], is_git=is_git,
-                            fingerprint=f"{int(touched)}:{main_repo_of(project) if is_git else ''}"))
+                            path_sizes={str(p): sizes[str(p)] for p in mine},
+                            fingerprint=[touched, str(main_repo_of(project)) if is_git else "",
+                                         {str(p): outputs[p] for p in mine if p in outputs}]))
     return out
 
 
 # ---------------------------------------------------------------- storage
 
-def cache_items():
+def cache_items(only=None):
     out = []
-    for name, locate, fallback, cmd, note in CACHES:
-        path = None
-        if locate and shutil.which(locate[0]):
-            p = run(locate, cwd=str(HOME), timeout=30)
-            if p and p.returncode == 0 and p.stdout.strip():
-                path = Path(p.stdout.strip().splitlines()[-1])
-        if path is None and fallback:
-            path = expand(fallback)
-        if path is None or not path.exists():
+    for name, locator, fallback, prune, note in CACHES:
+        if only and only != name:
             continue
+        cmd = []
+        if prune:
+            suffix = ".cmd" if os.name == "nt" and name in {"npm", "pnpm", "yarn"} else ""
+            executable = shutil.which(prune[0] + suffix)
+            if not executable:
+                continue
+            cmd = [os.path.abspath(executable), *prune[1:]]
+        if locator:
+            p = run([cmd[0], *locator[1:]], cwd=str(HOME), timeout=30)
+            if not p or p.returncode or not p.stdout.strip():
+                continue
+            path = Path(p.stdout.strip().splitlines()[-1])
+        else:
+            path = expand(fallback)
         if name == "npm":
             path = path / "_cacache"
-        if cmd and not shutil.which(cmd[0]):
+        if not path.is_absolute() or not path.is_dir():
             continue
         how = " ".join(cmd) if cmd else "delete contents"
         out.append(item("cache", "REMOVE", path,
                         f"{name} cache; `{how}`" + (f" ({note})" if note else ""),
-                        name=name, command=cmd or []))
-    if shutil.which("docker"):
-        p = run(["docker", "system", "df", "--format", "{{.Type}}\t{{.Reclaimable}}"], timeout=20)
+                        name=name, command=cmd))
+    if only in (None, "docker") and (docker := shutil.which("docker")):
+        docker = os.path.abspath(docker)
+        server = run([docker, "info", "--format", "{{.ID}}"], cwd=str(HOME), timeout=20)
+        if not server or server.returncode or not server.stdout.strip():
+            return out
+        p = run([docker, "system", "df", "--format", "{{.Type}}\t{{.Reclaimable}}"], cwd=str(HOME), timeout=20)
         if p and p.returncode == 0:
             for line in p.stdout.splitlines():
                 kind, _, rec = line.partition("\t")
@@ -794,7 +960,8 @@ def cache_items():
                     m = re.match(r"([\d.]+)\s*([kKMGT]?B)", rec)
                     size = parse_size(m.group(1) + m.group(2).upper()[0]) if m and m.group(2) != "B" else 0
                     out.append(item("cache", "REMOVE", "", "docker build cache; `docker builder prune -f`",
-                                    size=size, name="docker", command=["docker", "builder", "prune", "-f"]))
+                                    size=size, name="docker", command=[docker, "builder", "prune", "-f"],
+                                    fingerprint=server.stdout.strip()))
     return out
 
 
@@ -810,7 +977,7 @@ def prunable(path: Path, rule, keep_days: int):
         return
     include = [g for g in rule if not g.startswith("!")]
     exclude = [g[1:] for g in rule if g.startswith("!")]
-    for root, _dirs, files in os.walk(path):
+    for root, _dirs, files in walk_tree(path):
         for f in files:
             fp = os.path.join(root, f)
             rel = os.path.relpath(fp, path)
@@ -824,32 +991,207 @@ def prunable(path: Path, rule, keep_days: int):
                 yield fp, st.st_size
 
 
+def vscode_users():
+    base = HOME / "Library/Application Support" if sys.platform == "darwin" else Path(
+        os.getenv("XDG_CONFIG_HOME") or HOME / ".config")
+    if os.name == "nt":
+        base = Path(os.getenv("APPDATA") or HOME / "AppData/Roaming")
+    users = [base / edition / "User" for edition in ("Code", "Code - Insiders")]
+    if os.getenv("AGENT_CLEANUP_VSCODE_USER"):
+        users.append(expand(os.environ["AGENT_CLEANUP_VSCODE_USER"]))
+    return set(users)
+
+
 def session_storage():
     """Yield (label, path, workspace metadata) without opening transcripts."""
     for label, path in (
         ("Codex", "$CODEX_HOME/sessions"), ("Codex", "$CODEX_HOME/archived_sessions"),
-        ("Claude Code", "~/.claude/projects"), ("Gemini CLI", "~/.gemini/tmp"),
+        ("Claude Code", "$CLAUDE_CONFIG_DIR/projects"), ("Gemini CLI", "~/.gemini/tmp"),
     ):
         yield label, expand(path), None
     copilot = Path(os.getenv("COPILOT_HOME") or HOME / ".copilot").expanduser()
     for name in ("session-state", "session-store.db", "logs"):
         yield "Copilot CLI", copilot / name, None
-    base = HOME / "Library/Application Support" if sys.platform == "darwin" else Path(
-        os.getenv("XDG_CONFIG_HOME") or HOME / ".config")
-    users = [base / edition / "User" for edition in ("Code", "Code - Insiders")]
-    if os.getenv("AGENT_CLEANUP_VSCODE_USER"):
-        users.append(expand(os.environ["AGENT_CLEANUP_VSCODE_USER"]))
-    for user in users:
+    for user in vscode_users():
+        yield "VS Code agent sessions", user.parent / "agentSessionData", None
         yield "VS Code Copilot", user / "globalStorage/github.copilot-chat", None
         yield "VS Code", user / "globalStorage/emptyWindowChatSessions", None
-        for name in ("chatSessions", "chatEditingSessions"):
-            for path in (user / "workspaceStorage").glob("*/" + name):
-                yield "VS Code", path, path.parent / "workspace.json"
+        storage = user / "workspaceStorage"
+        if not session_stat(storage):
+            continue
+        for workspace in storage.iterdir():
+            info = session_stat(workspace)
+            if info and stat.S_ISDIR(info.st_mode):
+                for name in ("chatSessions", "chatEditingSessions"):
+                    path = workspace / name
+                    if session_stat(path):
+                        yield "VS Code", path, workspace / "workspace.json"
 
 
-def protected_paths(opts):
+def local_folder(value):
+    """Decode only local absolute file URIs, including VS Code's escaped drive colon."""
+    if not isinstance(value, str):
+        return None
+    uri = urlsplit(value)
+    if uri.scheme != "file" or uri.netloc or uri.query or uri.fragment or not uri.path.startswith("/"):
+        return None
+    # CPython 3.13 checks the drive separator before decoding escapes.
+    raw = re.sub(r"^/([a-zA-Z])%3[aA]/", r"/\1:/", uri.path) if os.name == "nt" else uri.path
+    name = url2pathname(raw)
+    if name.replace("\\", "/").startswith("//") or "\x00" in name:
+        return None
+    path = Path(name)
+    return path if path.is_absolute() else None
+
+
+def linked_checkout(path, repo):
+    """Verify both Git pointers without executing commands in a session-supplied directory."""
+    dotgit = path / ".git"
+    if not dotgit.is_file() or dotgit.is_symlink() or repo == path:
+        return None
+    admin = gitdir_target(dotgit)
+    if (not admin or admin.is_symlink() or not admin.parent.samefile(repo / ".git/worktrees")
+            or any(not (admin / f).is_file() or (admin / f).is_symlink() for f in ("gitdir", "commondir", "HEAD"))):
+        return None
+    backlink = (admin / "gitdir").read_text(encoding="utf-8").strip()
+    common = (admin / "commondir").read_text(encoding="utf-8").strip()
+    if not (admin / backlink).samefile(dotgit) or not (admin / common).samefile(repo / ".git"):
+        return None
+    head = (admin / "HEAD").read_text(encoding="utf-8").strip()
+    branch = head.removeprefix("ref: refs/heads/")
+    if branch == head and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
+        return None
+    # Use Git's spelling on case-insensitive or Unicode-normalizing volumes.
+    return (admin / backlink).resolve().parent, admin.resolve().parents[2], branch if branch != head else ""
+
+
+def session_stat(path):
+    """Distinguish absent session files from inaccessible or redirected ones."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(info.st_mode) or (os.name == "nt" and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise OSError(f"linked session path {path}")
+    return info
+
+
+def session_metadata(db):
+    uri = db.absolute().as_uri() + "?mode=ro"
+    # Immutable mode bypasses locks. Only offline WAL databases need it to avoid creating sidecars.
+    with db.open("rb") as stream:
+        stream.seek(18)  # SQLite header write/read versions.
+        wal_mode = stream.read(2) == b"\x02\x02"
+    if wal_mode and not session_stat(Path(str(db) + "-wal")) and not session_stat(Path(str(db) + "-journal")):
+        uri += "&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True, timeout=0.2)) as conn:
+        conn.execute("PRAGMA trusted_schema=OFF")
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='session_metadata' COLLATE NOCASE").fetchone():
+            return {}  # Other session providers may use a different schema.
+        return dict(conn.execute(
+            "SELECT key, value FROM session_metadata WHERE key IN "
+            "('copilot.worktree.path','copilot.worktree.repositoryRoot',"
+            "'copilot.worktree.branchName','isArchived')"))
+
+
+def session_databases(root):
+    """Path.glob suppresses access errors, which could hide active sessions."""
+    try:
+        if not session_stat(root):
+            return
+        for directory in root.iterdir():
+            info = session_stat(directory)
+            if not info or not stat.S_ISDIR(info.st_mode):
+                continue
+            db = directory / "session.db"
+            info = session_stat(db)
+            if not info:
+                continue
+            if not stat.S_ISREG(info.st_mode) or not info.st_size:
+                raise OSError(f"empty or unsafe session database {db}")
+            yield db
+    except OSError as exc:
+        raise RuntimeError(f"Cannot inspect VS Code sessions under {root}: {exc}. Check access and rescan.") from exc
+
+
+def copilot_worktrees(pins):
+    """Read only explicit worktree metadata. Any non-archived session protects the checkout."""
+    sessions = {}
+    for user in vscode_users():
+        for db in session_databases(user.parent / "agentSessionData"):
+            try:
+                meta = session_metadata(db)
+                path = local_folder(meta.get("copilot.worktree.path", ""))
+            except (sqlite3.Error, OSError, ValueError) as exc:
+                raise RuntimeError(f"Cannot read VS Code session metadata at {db}: {exc}. "
+                                   "Check the database and rescan.") from exc
+            if not path:
+                continue
+            try:
+                if path.is_symlink() or (os.name == "nt" and reparse(path)):
+                    pins.add(path.resolve())
+                    continue
+                path = path.resolve()
+                repo = local_folder(meta.get("copilot.worktree.repositoryRoot", ""))
+                checkout = linked_checkout(path, repo.resolve()) if repo else None
+                if not checkout:
+                    pins.add(path)
+                    continue
+                path, repo, branch = checkout
+                if meta.get("copilot.worktree.branchName", branch) != branch:
+                    pins.add(path)
+                    continue
+                flag = str(meta.get("isArchived")).lower()
+                state = {"true": "archived", "1": "archived", "false": "active",
+                         "0": "active", "": "active"}.get(flag, "unknown")
+                if state != "archived":
+                    pins.add(path)
+                previous = sessions.get(path)
+                if not previous or previous[2] == "archived" or state == "active":
+                    sessions[path] = (repo, branch, state)
+            except (OSError, ValueError, TypeError, RuntimeError):
+                pins.add(path)
+    return sessions
+
+
+def label_sessions(items, sessions, discover=False):
+    """Keep metadata-only discoveries review-only and outside fetch and branch scans."""
+    remaining = sessions.copy()
+    for entry in items:
+        entry.pop("session_state", None)  # Recheck may have copied the archived state from the plan.
+        if entry["kind"] in ("artifacts", "build-output", "archive", "backup"):
+            path = Path(entry["path"])
+            for root in (path, *path.parents):
+                if root in sessions:
+                    entry["session_state"] = sessions[root][2]
+                    break
+            continue
+        if entry["kind"] != "worktree":
+            continue
+        path = Path(entry["path"])
+        session = remaining.pop(path, None)
+        if not session:
+            continue
+        repo, branch, state = session
+        if Path(entry["repo"]) != repo or entry.get("branch") != branch:
+            entry.update({"class": "SKIP", "note": "VS Code worktree registration changed"})
+            continue
+        entry.update(owner="VS Code Copilot", session_state=state)
+        if state != "archived":
+            entry["class"] = "SKIP"
+        entry["note"] = f"VS Code Copilot ({state}) · " + entry["note"]
+    if discover:
+        for path, (repo, branch, state) in remaining.items():
+            items.append(item("worktree", "SKIP", path, f"VS Code Copilot ({state}) · outside scan scope",
+                              repo=str(repo), branch=branch, owner="VS Code Copilot", session_state=state))
+
+
+def protected_paths(opts, sessions=None):
     """Rebuild local pins and recent single-folder VS Code activity on each pass."""
     paths = {expand(p).resolve() for p in os.getenv("AGENT_CLEANUP_PROTECT", "").split(os.pathsep) if p}
+    found = copilot_worktrees(paths)
+    if sessions is not None:
+        sessions.update(found)
     for _, path, metadata in session_storage():
         paths.add(path.resolve())
         if not metadata:
@@ -858,18 +1200,20 @@ def protected_paths(opts):
             newest, _, complete = tree_stamp(path)
             if complete and NOW - newest >= getattr(opts, "recent_hours", 24) * 3600:
                 continue
-            uri = urlsplit(json.loads(metadata.read_text()).get("folder", ""))
-            if uri.scheme == "file" and not uri.netloc and uri.path.startswith("/"):
-                paths.add(Path(unquote(uri.path)).resolve())
-        except (OSError, ValueError, AttributeError, TypeError):
-            continue  # No reliable mapping for remote, multi-root or stale workspace records.
+            if not session_stat(metadata):
+                continue  # Empty editor windows need not have a folder mapping.
+            folder = local_folder(json.loads(metadata.read_text(encoding="utf-8")).get("folder", ""))
+            if folder:
+                paths.add(folder.resolve())
+        except (OSError, ValueError, AttributeError, TypeError) as exc:
+            raise RuntimeError(f"Cannot read VS Code workspace metadata at {metadata}: {exc}") from exc
     return paths
 
 
 MARKERS = {".active", ".keep", ".archive-ready", "agent-runs"}
 
 
-def protected(path, pins):
+def protected(path, pins, *, inspected=False):
     """Protect both sides of a containment overlap, including enclosing deletions."""
     path = Path(path).resolve()
     if any(p == path or p in path.parents or path in p.parents for p in pins):
@@ -884,11 +1228,10 @@ def protected(path, pins):
             (p / m).exists() for p in path.parents for m in (".active", ".keep", ".archive-ready")):
         return True
 
-    def failed(error):
-        raise error
-
+    if inspected:  # Artifact inventory already checked markers and nested repositories.
+        return False
     try:
-        for root, dirs, files in os.walk(path, onerror=failed) if path.is_dir() else ():
+        for root, dirs, files in walk_tree(path, onerror=raise_walk_error) if path.is_dir() else ():
             if MARKERS.intersection(dirs) or MARKERS.intersection(files):
                 return True
             if Path(root) != path and (".git" in dirs or ".git" in files):
@@ -900,12 +1243,13 @@ def protected(path, pins):
     return False
 
 
-def protect_items(items, pins):
+def protect_items(items, pins, *, inspected=False):
     for entry in items:
         if entry["class"] in ("KEEP-ACTIVE", "SKIP") or not entry["path"]:
             continue
         if entry["kind"] in ("artifacts", "build-output"):
-            entry["paths"] = [p for p in entry["paths"] if not protected(p, pins)]
+            entry["paths"] = [p for p in entry["paths"] if not protected(p, pins, inspected=inspected)]
+            entry["path_sizes"] = {p: entry["path_sizes"][p] for p in entry["paths"]}
             if entry["paths"]:
                 continue
         elif not protected(entry["path"], pins):
@@ -913,23 +1257,41 @@ def protect_items(items, pins):
         entry.update({"class": "SKIP", "note": "protected workspace, session data, nested checkout or run"})
 
 
+def selection_fingerprint(targets):
+    """Bind a bulk action to the exact reviewed names and contents."""
+    digest = hashlib.sha256()
+    for target in sorted(targets):
+        stamp = deep_fingerprint(target)
+        if not stamp:
+            return None
+        digest.update(os.fsencode(target) + b"\0" + stamp[1].encode())
+    return digest.hexdigest()
+
+
 def agent_data_items(opts):
     out = []
     seen = set()
+    selected = getattr(opts, "agent", None)
+    labels = set().union(*(AGENT_LABELS.get(name, set()) for name in selected or ()))
     for label, path, _ in session_storage():
+        if selected and label not in labels:
+            continue
         if path.exists() and path.resolve() not in seen:
             seen.add(path.resolve())
             out.append(item("session-storage", "SKIP", path, f"{label} storage, review only", size=du(path)))
     for agent, d, what, retention, rule in AGENT_DATA:
-        path = expand(d)
-        if not path.is_dir():
+        if selected and agent not in labels:
             continue
-        old = sum(size for _, size in prunable(path, rule, opts.keep_days))
-        if old < opts.min_size:
+        path = expand(d)
+        if not path.is_dir() or path.is_symlink():
+            continue
+        targets = {Path(p): size for p, size in prunable(path, rule, opts.keep_days)}
+        old = sum(targets.values())
+        if not targets or old < opts.min_size or not (fingerprint := selection_fingerprint(targets)):
             continue
         out.append(item("agent-data", "NEEDS-DECISION", path,
                         f"{agent} {what} older than {opts.keep_days}d; retention: {retention}",
-                        size=old, agent=agent, rule=rule, keep_days=opts.keep_days))
+                        size=old, agent=agent, rule=rule, keep_days=opts.keep_days, fingerprint=fingerprint))
     return out
 
 
@@ -937,41 +1299,56 @@ def trash_entries(t: Path):
     """Top-level items in the trash (Linux keeps them under files/ and info/)."""
     entries = []
     for sub in ((t / "files", t / "info") if (t / "files").is_dir() else (t,)):
+        if sub.is_symlink():
+            raise ValueError(f"Refusing linked trash directory {sub}")
         if sub.is_dir():
             entries += sorted(sub.iterdir())
     return entries
 
 
-def trash_fingerprint(t: Path) -> str:
-    h = hashlib.sha1()
-    for e in trash_entries(t):
-        try:
-            h.update(f"{e}:{int(e.lstat().st_mtime)}\n".encode())
-        except OSError:
-            pass
-    return h.hexdigest()
-
-
 def trash_items(opts):
     for t in (HOME / ".local/share/Trash", HOME / ".Trash"):
-        if t.is_dir():
+        if t.is_dir() and not t.is_symlink():
             size = du(t)
-            if size >= opts.min_size:
+            if size >= opts.min_size and (fingerprint := selection_fingerprint(trash_entries(t))):
                 return [item("trash", "NEEDS-DECISION", t, "files already deleted to the trash",
-                             size=size, fingerprint=trash_fingerprint(t))]
+                             size=size, fingerprint=fingerprint)]
     return []
 
 
 # ---------------------------------------------------------------- scan
 
+def in_agent_scope(path, repo, selected, sessions):
+    """Match registered checkouts by verified session or configured storage location."""
+    if path in sessions:
+        return "copilot" in selected
+    if "claude" in selected and repo / ".claude/worktrees" in path.parents:
+        return True
+    return any(expand(folder).resolve() in path.parents
+               for name, folder in AGENT_WORKTREE_ROOTS.items() if name in selected)
+
+
 def scan(opts):
-    pins = protected_paths(opts)
+    sessions = {}
+    pins = protected_paths(opts, sessions)
     cwds = process_cwds()
-    if cwds is None:
+    if os.name == "nt":
+        print("Windows checks for busy files and directories at apply time. Close editors first.",
+              file=sys.stderr)
+    elif cwds is None:
         print("warning: could not list running processes; every worktree is treated as in use",
               file=sys.stderr)
-    agent_roots = [expand(p) for p in AGENT_WORKTREE_ROOTS + opts.agent_root
+    selected = getattr(opts, "agent", None)
+
+    def scope(path, repo):
+        return in_agent_scope(path, repo, selected, sessions)
+
+    defaults = [folder for name, folder in AGENT_WORKTREE_ROOTS.items() if not selected or name in selected]
+    agent_roots = [expand(p) for p in defaults + opts.agent_root
                    + [p for p in os.environ.get("AGENT_CLEANUP_WORKTREE_ROOTS", "").split(os.pathsep) if p]]
+    for folder in agent_roots + [expand(r) for r in opts.root + opts.repo]:
+        if folder.exists():
+            run_archive.check_windows_path(folder)
     agent_roots = sorted({p.resolve() for p in agent_roots if p.is_dir()})
     roots = sorted({expand(r).resolve() for r in opts.root})
     repos, orphans, candidates = discover(roots, agent_roots, opts.depth)
@@ -989,19 +1366,22 @@ def scan(opts):
                         repos))
     if "git" in cats:
         with cf.ThreadPoolExecutor(8) as ex:
-            for res in ex.map(lambda r: RepoScan(r, opts, cwds, pins).scan(), repos):
+            for res in ex.map(lambda r: RepoScan(r, opts, cwds, pins).scan(scope=scope if selected else None), repos):
                 items += res
-        items += orphan_items(orphans, cwds)
+        if not selected:
+            items += orphan_items(orphans, cwds)
     if "artifacts" in cats:
         removable = {i["path"] for i in items if i["class"] == "REMOVE"}
         projects = {}
         for r in repos:
             for wt in worktrees(r):
+                if selected and not scope(Path(wt["path"]), r):
+                    continue
                 if (not wt["bare"] and not wt["locked"] and os.path.isdir(wt["path"])
                             and wt["path"] not in removable and owned_checkout(Path(wt["path"]), r)
                             and not rebasing_branch(wt["path"])):
                     projects.setdefault(Path(wt["path"]), True)
-        for root in roots:  # non-git projects directly under a root
+        for root in (() if selected else roots):  # non-git projects directly under a root
             for d in sorted(root.iterdir()) if root.is_dir() else []:
                 if (d.is_dir() and not d.is_symlink() and not (d / ".git").exists()
                         and not d.name.startswith(".") and not d.name.endswith(".worktrees")):
@@ -1018,13 +1398,13 @@ def scan(opts):
     if "trash" in cats:
         items += trash_items(opts)
 
-    protect_items((i for i in items if i["kind"] != "worktree"), pins)
+    protect_items((i for i in items if i["kind"] != "worktree"), pins, inspected=True)
+    label_sessions(items, sessions, discover="git" in cats and (not selected or "copilot" in selected))
 
     def size_of(i):  # only what could be reclaimed is measured
         if i["size"] or not i["path"] or i["kind"] == "branch" or i["class"] in ("KEEP-ACTIVE", "SKIP"):
             return i["size"]
         if "paths" in i:
-            i["path_sizes"] = {p: du(p) for p in i["paths"]}
             return unique_bytes([i])
         return du(i["path"])
 
@@ -1045,13 +1425,9 @@ def unique_bytes(items):
     """Count whole directories once, including any separately listed children."""
     sizes = {}
     extra = 0
-    legacy_groups = []
     for entry in items:
         if "path_sizes" in entry:
             sizes.update(entry["path_sizes"])
-        elif "paths" in entry:
-            # Older plans only recorded one combined size for a project's artifacts.
-            legacy_groups.append(entry)
         elif not entry["path"] or entry["kind"] == "agent-data":
             # Docker estimates and filtered subsets have no whole-directory target.
             extra += entry["size"]
@@ -1062,10 +1438,6 @@ def unique_bytes(items):
     for path, size in roots.items():
         if not any(parent in roots for parent in path.parents):
             extra += size
-    for group in legacy_groups:
-        project = Path(group["path"])
-        if project not in roots and not any(parent in roots for parent in project.parents):
-            extra += group["size"]
     return extra
 
 
@@ -1101,25 +1473,44 @@ def render(items, show_all: bool):
     return "\n".join(lines)
 
 
+def plan_id(raw):
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
 def cmd_scan(opts):
     items = scan(opts)
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    plan = {"version": VERSION, "created": dt.datetime.now().isoformat(timespec="seconds"),
+    plan = {"version": VERSION, "created": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
             "created_ts": NOW, "options": {k: v for k, v in vars(opts).items() if k != "func"},
             "items": items}
-    PLAN_FILE.write_text(json.dumps(plan, indent=1))
+    plan["platform"] = sys.platform
+    raw = json.dumps(plan).encode()
+    token = plan_id(raw)
+    target = STATE_DIR / f"{token}.json"
+    with tempfile.TemporaryDirectory(dir=STATE_DIR) as temp:
+        staged = Path(temp) / "plan"
+        staged.write_bytes(raw)
+        staged.replace(target)
+    for old in STATE_DIR.glob("*.json"):
+        if re.fullmatch(r"[a-f0-9]{24}", old.stem) and old != target:
+            try:
+                if (NOW - old.lstat().st_mtime > PLAN_MAX_AGE_HOURS * 3600
+                        and old.is_file() and not old.is_symlink() and plan_id(old.read_bytes()) == old.stem):
+                    old.unlink()
+            except OSError:
+                pass  # Another client may already have expired it.
     if opts.json:
-        print(json.dumps(plan, indent=1))
+        print(json.dumps(dict(plan, plan_id=token), indent=1))
         return 0
-    print(f"agent-cleanup {VERSION} scan, {plan['created']}. Plan saved to {short(PLAN_FILE)}")
+    print(f"agent-cleanup {VERSION} scan, {plan['created']}. Plan saved to {short(target)}")
     print(render(items, opts.all))
-    print("Next: apply --recommended   or   apply <ids>   (add --dry-run to preview)")
+    print(f"Preview: apply --plan {token} --dry-run <ids>  (or --recommended)")
     return 0
 
 
 # ---------------------------------------------------------------- apply
 
-def parse_ids(tokens):
+def parse_ids(tokens, count):
     ids = set()
     for tok in tokens:
         for part in tok.split(","):
@@ -1128,46 +1519,78 @@ def parse_ids(tokens):
             m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
             if not m or (m.group(2) and int(m.group(2)) < int(m.group(1))):
                 raise ValueError(f"bad id or range: {part}")
-            ids.update(range(int(m.group(1)), int(m.group(2) or m.group(1)) + 1))
+            first, last = int(m.group(1)), int(m.group(2) or m.group(1))
+            if first < 1 or last > count:
+                raise ValueError(f"unknown id or range: {part}")
+            ids.update(range(first, last + 1))
     return ids
 
 
-def recheck(planned, opts):
-    """Current state of each planned item, re-derived the same way scan did."""
-    pins = protected_paths(opts)
+def recheck(entry, opts):
+    """Rebuild only the reviewed target after slow size and lock checks."""
+    kind = entry["kind"]
+    path = Path(entry["path"]) if entry["path"] else None
     cwds = process_cwds()
-    fresh = {}
-    repos = {i["repo"] for i in planned if i["kind"] in ("worktree", "branch", "remote-branch")}
-    for r in repos:
-        if os.path.isdir(r):
-            for i in RepoScan(Path(r), opts, cwds, pins).scan():
-                fresh[i["key"]] = i
-    for i in planned:
-        k, p = i["kind"], Path(i["path"]) if i["path"] else None
-        if k == "orphan-worktree" and p and p.is_dir() and is_orphan(p) and not in_use(str(p), cwds):
-            fresh[i["key"]] = dict(i, fingerprint=deep_fingerprint(p)[1])
-        elif k in ("archive", "backup") and p and (p.exists() or p.is_symlink()):
-            if not (p.is_dir() and in_use(str(p), cwds)):
-                fresh[i["key"]] = dict(i, fingerprint=deep_fingerprint(p)[1])
-        elif k in ("artifacts", "build-output") and p and p.is_dir():
-            if p.is_symlink() or (p / ".git").exists() != i["is_git"]:
-                continue
-            if i["is_git"]:
-                owner = main_repo_of(p)
-                if not owner or not owned_checkout(p, owner) or rebasing_branch(p) or not any(
-                        wt["path"] == str(p) and not wt["locked"] for wt in worktrees(owner)):
-                    continue
-            for cur in artifact_items(p, i["is_git"], opts, cwds):
-                fresh[cur["key"]] = cur
-        elif k == "trash" and p and p.is_dir():
-            fresh[i["key"]] = dict(i, fingerprint=trash_fingerprint(p))
-        elif k in ("cache", "agent-data") and (p is None or p.exists()):
-            if k == "agent-data" and not any(p == expand(d) and i.get("rule") == rule
-                                             for _, d, _, _, rule in AGENT_DATA):
-                continue  # Old plans may still offer session deletion.
-            fresh[i["key"]] = dict(i)  # rules are re-applied at delete time (age only grows)
-    protect_items((i for i in fresh.values() if i["kind"] != "worktree"), pins)
-    return fresh
+    rows = []
+    repo = None
+    if kind in ("worktree", "branch", "remote-branch"):
+        repo = Path(entry["repo"])
+        if repo.is_dir():
+            scanner = RepoScan(repo, opts, cwds, set())
+            if kind == "remote-branch":
+                if not scanner.base_tree or scanner.prs.get(entry["branch"], ("",))[0] == "OPEN":
+                    return None
+                key = entry["local_key"]
+                if key in opts.removed:
+                    # Only allow a missing ref after we removed its reviewed local item.
+                    ref = run(["git", "-C", str(repo), "show-ref", "--verify", "--quiet",
+                               "refs/heads/" + entry["branch"]])
+                    if not ref or ref.returncode != 1:
+                        return None
+                    local = [entry]
+                else:
+                    local = scanner.scan(only_key=key)
+                    protect_items(local, protected_paths(opts))
+                    if not local or local[0].get("fingerprint") != entry["local_fingerprint"]:
+                        return None
+                rows = scanner.remote_items(local)
+            else:
+                rows = scanner.scan(only_key=entry["key"])
+    elif kind == "orphan-worktree" and path.is_dir() and is_orphan(path):
+        rows = orphan_items([path], cwds)
+    elif kind in ("archive", "backup"):
+        rows = candidate_items([path], opts, cwds)
+    elif kind in ("artifacts", "build-output") and path.is_dir():
+        if path.is_symlink() or (path / ".git").exists() != entry["is_git"]:
+            return None
+        if entry["is_git"]:
+            repo = main_repo_of(path)
+            if not repo or not owned_checkout(path, repo) or rebasing_branch(path) or not any(
+                    wt["path"] == str(path) and not wt["locked"] for wt in worktrees(repo)):
+                return None
+        rows = artifact_items(path, entry["is_git"], opts, cwds)
+    elif kind in ("trash", "agent-data") and path.is_dir() and not path.is_symlink():
+        if kind == "trash":
+            targets = trash_entries(path)
+        elif any(path == expand(d) and entry["rule"] == rule for _, d, _, _, rule in AGENT_DATA):
+            targets = [Path(p) for p, _ in prunable(path, entry["rule"], entry["keep_days"])]
+        else:
+            return None
+        rows = [dict(entry, fingerprint=selection_fingerprint(targets), targets=targets)]
+    elif kind == "cache":
+        rows = [row for row in cache_items(entry["name"]) if row["command"] == entry["command"]]
+    current = next((row for row in rows if row["key"] == entry["key"]), None)
+    if current is None:
+        return None
+    sessions = {}
+    pins = protected_paths(opts, sessions)
+    protect_items([current], pins)
+    label_sessions([current], sessions)
+    if getattr(opts, "agent", None) and repo and not in_agent_scope(path, repo, opts.agent, sessions):
+        return None
+    if current.get("session_state") != entry.get("session_state"):
+        return None
+    return current
 
 
 def rescue_branch(repo, br):
@@ -1190,7 +1613,7 @@ def execute(i, opts):
     """Perform one item's action. Returns a short result string."""
     k, path, repo, br = i["kind"], i["path"], i.get("repo", ""), i.get("branch", "")
     if opts.dry_run:
-        return "would " + describe(i)
+        return "would " + describe(i, opts.force)
     if k == "worktree":
         rescue = ""
         head = i.get("head")
@@ -1246,32 +1669,24 @@ def execute(i, opts):
         for child in Path(path).iterdir():
             safe_rmtree(child)
         return "emptied"
-    if k == "agent-data":
-        n = 0
-        for target, _ in list(prunable(Path(path), i["rule"], i["keep_days"])):
-            safe_rmtree(Path(target))
-            n += 1
-        for root, dirs, files in os.walk(path, topdown=False):
-            if root != path and not dirs and not files:
-                try:
-                    os.rmdir(root)
-                except OSError:
-                    pass
-        return f"deleted {n} item(s) older than {i['keep_days']}d"
-    if k == "trash":
-        for e in trash_entries(Path(path)):
-            safe_rmtree(e)
-        return "trash emptied"
+    if k in ("agent-data", "trash"):
+        for target in i["targets"]:
+            safe_rmtree(target)
+        if k == "trash":
+            return "trash emptied"
+        return f"deleted {len(i['targets'])} item(s) older than {i['keep_days']}d"
     raise RuntimeError(f"no action for kind {k}")
 
 
-def describe(i):
+def describe(i, force=False):
     k = i["kind"]
+    flag = " --force" if force and i["class"] == "NEEDS-DECISION" else ""
     return {
-        "worktree": f"git worktree remove {short(i['path'])}" + (" + delete branch " + i["branch"]
+        "worktree": f"git worktree remove{flag} {short(i['path'])}" + (" + git branch -D " + i["branch"]
                                                                  if i.get("branch") and i["class"] == "REMOVE" else ""),
         "branch": f"git branch -D {i.get('branch')}",
-        "remote-branch": f"git push origin --delete {i.get('branch')} (with lease)",
+        "remote-branch": f"git push --force-with-lease=refs/heads/{i.get('branch')}:{i.get('fingerprint')} "
+                         f"origin :refs/heads/{i.get('branch')}",
         "artifacts": "delete " + ", ".join(short(p) for p in i.get("paths", [])),
         "build-output": "delete " + ", ".join(short(p) for p in i.get("paths", [])),
         "cache": "run " + (" ".join(i.get("command") or []) or f"empty {short(i['path'])}"),
@@ -1280,23 +1695,42 @@ def describe(i):
     }.get(k, f"delete {short(i['path'])}")
 
 
-def execute_measured(entry, opts):
+class PlanChanged(RuntimeError):
+    """Reviewed evidence no longer matches."""
+
+
+def execute_measured(entry, opts, scan_opts):
     """Measure at execution time because prior actions may have removed overlapping paths."""
-    if opts.dry_run or entry["kind"] in ("branch", "remote-branch"):
-        return execute(entry, opts), 0
-    if not entry["path"]:  # Docker supplies an estimate without a local directory.
-        return execute(entry, opts), entry["size"]
-    targets = entry.get("paths", [entry["path"]])
-    before = {path: du(path) for path in targets}
-    result = execute(entry, opts)
+    targets = entry.get("paths", [entry["path"]] if entry["path"] else [])
+    before = {} if opts.dry_run else {path: du(path) for path in targets}
+    if os.name == "nt" and not all(windows_idle(Path(path)) for path in targets if os.path.lexists(path)):
+        raise PlanChanged("busy, inaccessible or linked Windows target")
+    current = recheck(entry, scan_opts)
+    if not current:
+        raise PlanChanged("no longer present, protected or now in use")
+    if current["class"] != entry["class"] or current.get("fingerprint") != entry.get("fingerprint"):
+        raise PlanChanged(f"changed since scan (now {current['class']}: {current['note']})")
+    if "paths" in entry and set(entry["paths"]) != set(current["paths"]):
+        raise PlanChanged("artifact selection changed since scan")
+    result = execute(current, opts)
+    if not targets and not opts.dry_run:
+        return result, entry["size"]
     return result, sum(max(size - du(path), 0) for path, size in before.items())
 
 
 def cmd_apply(opts):
-    if not PLAN_FILE.exists():
-        print("No plan found. Run `scan` first.", file=sys.stderr)
+    if not re.fullmatch(r"[a-f0-9]{24}", opts.plan):
+        print("Invalid plan ID. Use the ID from scan.", file=sys.stderr)
         return 2
-    plan = json.loads(PLAN_FILE.read_text())
+    path = STATE_DIR / f"{opts.plan}.json"
+    raw = path.read_bytes() if path.is_file() and not path.is_symlink() else b""
+    if not raw or plan_id(raw) != opts.plan:
+        print("Plan missing or changed. Scan and review again.", file=sys.stderr)
+        return 2
+    plan = json.loads(raw)
+    if plan.get("platform") != sys.platform:
+        print("Run scan again on this platform before applying.", file=sys.stderr)
+        return 2
     age_h = (time.time() - plan.get("created_ts", 0)) / 3600
     if age_h > PLAN_MAX_AGE_HOURS:
         print(f"The plan is {age_h:.0f}h old. Run `scan` again first.", file=sys.stderr)
@@ -1310,49 +1744,41 @@ def cmd_apply(opts):
                   and (i["kind"] != "remote-branch" or opts.remote)]
     else:
         try:
-            ids = parse_ids(opts.ids)
+            ids = parse_ids(opts.ids, len(items))
         except ValueError as e:
             print(e, file=sys.stderr)
-            return 2
-        unknown = ids - {i["id"] for i in items}
-        if unknown:
-            print(f"Unknown id(s): {sorted(unknown)}", file=sys.stderr)
             return 2
         chosen = [i for i in items if i["id"] in ids]
     if not chosen:
         print("Nothing selected.")
         return 0
-    scan_opts = argparse.Namespace(**o)
-    fresh = recheck(chosen, scan_opts)
+    scan_opts = argparse.Namespace(**o, removed=set())
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     freed, failures = 0, 0
     # Worktrees before their branches; branches before remote branches.
     rank = {"worktree": 0, "branch": 1, "remote-branch": 2}
     for i in sorted(chosen, key=lambda x: rank.get(x["kind"], 3)):
         label = f"#{i['id']} {i['kind']} {short(i['path']) or i.get('branch', '')}".rstrip()
-        cur = fresh.get(i["key"])
         if i["class"] in ("KEEP-ACTIVE", "SKIP"):
             result, ok = f"refused: class {i['class']} is never acted on", False
         elif i["kind"] == "remote-branch" and not opts.remote:
             result, ok = "refused: deleting branches on origin needs --remote", False
-        elif cur is None:
-            result, ok = "skipped: no longer present or now in use", False
-        elif cur["class"] != i["class"] or cur.get("fingerprint") != i.get("fingerprint"):
-            result, ok = f"skipped: changed since scan (now {cur['class']}: {cur['note']})", False
         else:
-            if "paths" in i:  # only dirs that still qualify now
-                i = dict(i, paths=[p for p in i["paths"] if p in cur["paths"]])
             try:
-                result, change = execute_measured(i, opts)
+                result, change = execute_measured(i, opts, scan_opts)
+                if not opts.dry_run and i["kind"] in ("worktree", "branch"):
+                    scan_opts.removed.add(i["key"])
                 freed += change
                 ok = True
-            except Exception as e:  # report and continue with the rest
+            except PlanChanged as e:
+                result, ok = f"skipped: {e}", False
+            except (OSError, ValueError, RuntimeError) as e:
                 result, ok = f"failed: {e}", False
         failures += not ok
         print(f"{label}: {result}")
         if not opts.dry_run:
             with LOG_FILE.open("a") as f:
-                f.write(json.dumps({"at": dt.datetime.now().isoformat(timespec="seconds"), "ok": ok,
+                f.write(json.dumps({"plan_id": opts.plan, "at": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "ok": ok,
                                     "result": result, "item": i}) + "\n")
     if not opts.dry_run:
         print(f"\nFreed about {human(freed)}. {failures} item(s) not applied. Log: {short(LOG_FILE)}")
@@ -1374,6 +1800,8 @@ def main(argv=None):
     s.add_argument("--root", action="append", default=[],
                    help="folder of projects to sweep for repos, artifacts, archives and backups (repeatable)")
     s.add_argument("--agent-root", action="append", default=[], help="extra agent worktree folder")
+    s.add_argument("--agent", action="append", choices=[*CLIENTS, "all"],
+                   help="limit results to client storage and registered worktrees (repeatable)")
     s.add_argument("--only", type=lambda v: v.split(","), help=f"comma list from {','.join(CATEGORIES)}")
     s.add_argument("--base", help="base branch for every repo (default: origin/HEAD per repo)")
     s.add_argument("--stale-days", type=int, default=14, help="untouched this long counts as stale (14)")
@@ -1390,7 +1818,8 @@ def main(argv=None):
     s.set_defaults(func=cmd_scan)
 
     a = sub.add_parser("apply", help="act on plan items after re-checking them")
-    a.add_argument("ids", nargs="*", help="item ids from the last scan: 3 5 7-9 or 3,5,7-9")
+    a.add_argument("--plan", required=True, help="plan ID from the reviewed scan")
+    a.add_argument("ids", nargs="*", help="item ids in the reviewed plan: 3 5 7-9 or 3,5,7-9")
     a.add_argument("--recommended", action="store_true", help="every REMOVE item (remote branches need --remote)")
     a.add_argument("--remote", action="store_true", help="allow deleting the chosen branches on origin")
     a.add_argument("--dry-run", action="store_true", help="show what would happen")
@@ -1407,8 +1836,14 @@ def main(argv=None):
 
     opts = ap.parse_args(argv)
     if opts.cmd == "archive":
-        import run_archive
-        return run_archive.command(opts)
+        return run_archive.command(opts, protected_paths)
+    if opts.cmd == "scan" and opts.agent:
+        if "all" in opts.agent:
+            opts.agent = CLIENTS
+        allowed = ["agents", "git", "artifacts"]
+        if opts.remote or opts.fetch or (opts.only and set(opts.only) - set(allowed)):
+            ap.error("--agent supports local git,artifacts,agents only. Omit --remote and --fetch.")
+        opts.only = opts.only or allowed
     if opts.cmd == "scan" and opts.only:
         bad = set(opts.only) - set(CATEGORIES)
         if bad:
@@ -1417,11 +1852,14 @@ def main(argv=None):
         here = git(os.getcwd(), "rev-parse", "--show-toplevel")
         if here:
             opts.repo = [here]
-    if opts.cmd == "apply" and not opts.ids and not opts.recommended:
-        ap.error("give item ids or --recommended")
+    if opts.cmd == "apply" and bool(opts.ids) == opts.recommended:
+        ap.error("choose either item ids or --recommended")
     if not shutil.which("git"):
         ap.error("git is required")
-    return opts.func(opts)
+    try:
+        return opts.func(opts)
+    except (OSError, RuntimeError, ValueError) as error:
+        ap.error(str(error))
 
 
 if __name__ == "__main__":

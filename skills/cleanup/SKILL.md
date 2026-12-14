@@ -3,7 +3,7 @@ name: cleanup
 description: Organize generated development runs, archive completed runs to a NAS, reclaim disk space and prune branches left behind by AI coding agents - merged or abandoned git worktrees, merged branches, stale build artifacts (node_modules, .venv, target), old archives and backups, package caches, and agent logs and review-only session history. Use when the user runs /cleanup, says the disk is full, or asks to clean up worktrees, branches, or storage.
 license: MIT
 metadata:
-  version: "1.1.0"
+  version: "2.1.0"
   repository: https://github.com/akira69/agent-cleanup
 ---
 
@@ -11,13 +11,17 @@ metadata:
 
 Python 3.9+ and git on macOS, Linux or WSL. gh (GitHub CLI) is optional and lets squash-merged branches be recognised by PR state.
 
+Native Windows (experimental) uses CPython 3.13 and Git for Windows. Use `python`, semicolon-separated protection paths and a private mapped SMB or UNC folder. Confirm share identity and inherited permissions. Windows probes exclusive file and directory access at apply and move time instead of using lsof. Close editors and stop writers first. Keep files that require Windows metadata, ACLs or alternate streams.
+
 Free disk space and prune branches with one scan, one confirmation, and one apply. Every deletion goes through `scripts/agent_cleanup.py` in this skill's directory. Right before acting, it re-checks each git item, artifact folder, archive and the trash, and skips anything that changed since the scan.
 
-## Shared Codex and Copilot use
+## Independent and shared clients
 
-From the trusted repository root, run `python3 scripts/install_shared.py` for setup and after pulling updates. It links Copilot to the maintained Codex installation. Preserve conflicting customizations and reconcile manually. Verify `/cleanup` in a fresh VS Code chat. Use `--unlink` with the installer to remove only its Copilot link. Restore a backed-up installation and matching hash record to undo a shared update.
+The CLI works independently. For installation or updates from a trusted checkout use `python3 scripts/install_shared.py --agent NAME`. Repeat `--agent` for any combination of `codex`, `copilot`, `claude`, `gemini`, `cursor` and `opencode`. Use `--agent all` only when the user wants all six destinations created. With no argument it selects existing client homes. Use `--agent agents` for the shared ~/.agents folder. Preserve customizations. Verify `/cleanup` in a fresh chat.
 
-Treat Codex and Copilot as sharing the same files and last plan. Use Git registration to find worktrees, including sibling `<repo>.worktrees` folders. Never infer ownership from a name. Check both agents for active work. Recent local single-folder VS Code chat activity can be detected, but remote, idle, multi-root and unsaved work can be missed. Use `.keep` or local `AGENT_CLEANUP_PROTECT` paths for uncertain cases. Skip anything of uncertain ownership. Session history is review-only. Use `scan --only agents --all --min-size 0` to inspect sizes. For preview-only requests omit `--fetch`, use a temporary XDG_STATE_HOME and stop after the scan. Reconfirm if another scan replaced a plan.
+Codex and Copilot share files. Keep each scan's plan ID with its numbered items. Use Git registration to find worktrees, including sibling `<repo>.worktrees` folders. Never infer ownership from a name. Check both agents for active work. Recent local single-folder VS Code chat activity can be detected, but remote, idle, multi-root and unsaved work can be missed. Use `.keep` or local `AGENT_CLEANUP_PROTECT` paths for uncertain cases. Skip anything of uncertain ownership. Session history is review-only. Use `scan --only agents --all --min-size 0` to inspect sizes. For preview-only requests omit `--fetch`, use a temporary XDG_STATE_HOME and stop after the scan. If session metadata is unreadable, resolve the error before rescanning.
+
+On macOS, Windows and Linux, use `scan --only git --all` to review VS Code Copilot ownership. The scanner checks local `agentSessionData` metadata against Git registration. Keep active and uncertain sessions protected. An archived session alone never authorizes deletion. Rescan after upgrading or switching platforms.
 
 ## Generated builds, logs and traces
 
@@ -25,12 +29,14 @@ Use this workflow separately from the general cleanup scan. Observe project-spec
 
 1. When an agent chooses a location for large generated outputs, group them by effort and run under an ignored directory such as `outputs/agent-runs/<effort>/<UTC-timestamp>-<unique-id>/`. Keep logs, traces and generated builds together. Keep credentials, source, editable assets, user documents and irreplaceable deliverables outside. Use `.active` during writes. Close writers, remove `.active`, then create an empty `.archive-ready` file when the run is disposable after archiving. A `.keep` file pins it. Never mark mixed legacy directories based on age.
 2. For each effort, preview with `python3 scripts/agent_cleanup.py archive --runs RUNS --destination DEST` using this skill's script path. Check the expected NAS identity and project folder. Inspect links from outside RUNS and pin any dependencies. Always keep at least the two newest eligible runs and seven days. Keep destination paths and NAS identity local. Verify the actual mount source and project identity marker before moving. Defer if uncertain. For Hellcats follow the local hellcats-archive skill at setup and wrap-up, including its separate Mac app procedure and limited authorization.
-3. Append `--move` only for an authorized archive. Use an existing dedicated folder on a separate mounted volume. The command checks for open files with lsof, verifies SHA-256 on readback and rechecks the source. Report retained items, incomplete transfers, receipt locations and measured space recovered. For macOS app bundles or files requiring resource forks, follow the project's metadata-preserving archive procedure.
+3. Append `--move` only for an authorized archive. Use an existing dedicated folder on a separate mounted volume. The command checks for open files, verifies SHA-256 on readback and rechecks the source. Report retained items, incomplete transfers, receipt locations and measured space recovered. For macOS app bundles or files requiring resource forks, follow the project's metadata-preserving archive procedure.
 4. To restore, compare the package SHA-256 with receipt.json, inspect the tar listing and extract into an empty folder. Check before replacing any newer file.
 
 ## 1. Scope
 
 Choose what to scan:
+
+- **Specific clients** Use `scan --agent claude` for one client, repeat the flag for a subset (`--agent codex --agent copilot`), or use `--agent all` for every known client. In addition to the six installation targets, scans support `conductor` and `vibe-kanban` worktree locations. Limit results to matching storage and registered worktrees with their artifacts where supported. Use only local `git,artifacts,agents` categories. Omit `--fetch` and `--remote`. Check all clients for protections. Keep unverified worktrees out of client-specific cleanup.
 
 - **This repo** (default): run from inside it with no `--root`. The scan covers this repo, the agent worktree folders (Codex, Copilot via registered Git worktrees, Cursor, Conductor, Vibe Kanban), package caches, agent logs and the trash.
 - **Whole machine**: the user says disk full, all projects, or everything. Add `--root <dir>` for each folder that holds their projects. Look for the usual ones (`~/code`, `~/dev`, `~/src`, `~/projects`, `~/repos`, `~/Developer`, `~/Documents/*`). If none of them exist, ask the user.
@@ -69,10 +75,10 @@ Done when the user has answered.
 
 ## 4. Apply
 
-Pass exactly the ids the user picked:
+Use the plan ID from the reviewed scan (`plan_id` in JSON) and exactly the item IDs the user picked. A changed or expired plan requires a new scan and confirmation.
 
 ```
-python3 <skill-dir>/scripts/agent_cleanup.py apply 1 2 5 9-14
+python3 <skill-dir>/scripts/agent_cleanup.py apply --plan PLAN_ID 1 2 5 9-14
 ```
 
 Add `--remote` only when the picked ids include remote branches the user approved in their own question. `apply --recommended` takes every REMOVE item; use it only when the user approved all of them and nothing else.
