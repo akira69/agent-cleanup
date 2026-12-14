@@ -270,7 +270,7 @@ Left alone: open PRs, anything touched in the last `--stale-days`, branches crea
 | OpenCode | | `~/.local/share/opencode/snapshot`, `log` | none; `"snapshot": false` turns snapshots off |
 | Cursor | `~/.cursor/worktrees`¹ | | `cursor.worktreeMaxCount` |
 | Conductor | `~/conductor/workspaces`¹ | | |
-| Vibe Kanban | `/var/tmp/vibe-kanban/worktrees` | | cleans orphans on startup |
+| Vibe Kanban | `/var/tmp/vibe-kanban/worktrees` on Linux when both directories pass the ownership checks below | | cleans orphans on startup |
 
 ¹ Not stated in the tool's docs; a missing folder is skipped. If your agent keeps worktrees somewhere else, pass `--agent-root` or [open an issue](https://github.com/akira69/agent-cleanup/issues).
 
@@ -279,6 +279,10 @@ Worktrees in any other folder are found through their repository. A scan with `-
 ## Safety
 
 These rules cover `scan` and `apply`. The [archive workflow](#archive-generated-agent-runs) records a separate receipt for each transfer.
+
+Run cleanup from a trusted environment. It searches absolute directories on `PATH` for known tools and passes their absolute paths to subprocesses. Empty, relative and working-directory entries are excluded. This applies to Git and archive checks as well as cache commands. Keep the remaining directories and repositories trusted. If Git or `lsof` cannot be found, fix `PATH` before retrying.
+
+The built-in Vibe Kanban location is a shared Linux path. Cleanup only discovers it automatically if `vibe-kanban` and `worktrees` are real directories owned by the current user and neither permits group or public writes. It checks them again before applying a plan to paths there.
 
 - **`scan` doesn't change your files.** It runs git with optional locks off, so it doesn't refresh the index. The merge check may leave a few loose objects that `git gc` removes later. `--fetch` updates remote-tracking refs.
 - **Deletion takes a pick.** `apply --recommended` takes REMOVE items only. NEEDS-DECISION items need their id. KEEP-ACTIVE and SKIP items are refused even by id. Remote branches need `--remote` on both scan and apply.
