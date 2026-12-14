@@ -40,13 +40,18 @@ def tool_path(name, search):
 def run_tool(args, *, cwd=None, timeout=120, check=False, text=False):
     """Launch a known tool. An absolute cache command must still match the discovered program."""
     program = args[0]
-    search = search_path(args[2] if args[:2] == ["git", "-C"] else cwd)
+    working = args[2] if args[:2] == ["git", "-C"] else cwd
+    search = search_path(working)
     name = os.path.basename(program)
     if os.name == "nt":
         name = os.path.splitext(name)[0]
     executable = tool_path(name, search)
     if not executable or program not in (name, executable):
         raise FileNotFoundError(f"Cannot locate approved tool: {program}")
+    # Reject aliases too, without probing every PATH entry on each Git call.
+    directory = Path(executable).resolve(strict=True).parent
+    if directory == Path.cwd().resolve() or (working and directory == Path(working).resolve()):
+        raise PermissionError(f"Refusing tool from working directory: {executable}")
     # Ruff cannot infer the allowlist and absolute path check above. Arguments stay separate.
     return subprocess.run(  # noqa: S603
         [executable, *args[1:]], cwd=cwd, env={**os.environ, "PATH": search}, shell=False,

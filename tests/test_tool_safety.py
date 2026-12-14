@@ -55,6 +55,18 @@ class ToolTests(unittest.TestCase):
             cleanup.run(["git", "-C", str(self.repo), "status"])
             self.assertEqual(start.call_args.args[0][0], expected)
 
+    def test_working_directory_alias_cannot_supply_git(self):
+        alias = self.root / "alias"
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(self.repo), str(alias))
+        else:
+            alias.symlink_to(self.repo, target_is_directory=True)
+        self.stub(self.repo, "git")
+        with patch.dict(os.environ, PATH=str(alias)), patch.object(subprocess, "run") as start:
+            self.assertIsNone(cleanup.run(["git", "-C", str(self.repo), "status"]))
+            start.assert_not_called()
+
     def test_no_implicit_lookup_when_path_is_unusable(self):
         with patch.dict(os.environ, PATH=os.pathsep.join(("", ".", "bin"))), \
                 patch.object(subprocess, "run") as start:

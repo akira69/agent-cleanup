@@ -284,6 +284,8 @@ Run cleanup from a trusted environment. It searches absolute directories on `PAT
 
 The built-in Vibe Kanban location is a shared Linux path. Cleanup only discovers it automatically if `vibe-kanban` and `worktrees` are real directories owned by the current user and neither permits group or public writes. It checks them again before applying a plan to paths there.
 
+Run `ruff check --config skills/ruff.toml skills scripts` to reproduce the CI security and quality checks. Two line-specific exceptions cover the checked Vibe Kanban path and the validated subprocess call. Use `--ignore-noqa --select S` to inspect both sites.
+
 - **`scan` doesn't change your files.** It runs git with optional locks off, so it doesn't refresh the index. The merge check may leave a few loose objects that `git gc` removes later. `--fetch` updates remote-tracking refs.
 - **Deletion takes a pick.** `apply --recommended` takes REMOVE items only. NEEDS-DECISION items need their id. KEEP-ACTIVE and SKIP items are refused even by id. Remote branches need `--remote` on both scan and apply.
 - **Re-checked before acting.** Each selected item gets a fresh check before execution. The scanner hashes changed Git files, unique ignored content, release outputs, old archives, backups, selected logs and trash contents. A large trash folder can take time to read. Use `--only` to narrow the scan. Incomplete inventories cannot authorize removal. Artifact sizes are estimates based on file lengths. Regenerable directories receive age and ownership checks.

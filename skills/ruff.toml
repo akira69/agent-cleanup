@@ -1,0 +1,4 @@
+target-version = "py39"
+
+[lint]
+extend-select = ["B", "C4", "I", "PLW", "RUF100", "S"]
