@@ -28,6 +28,7 @@ class ArchiveTest(unittest.TestCase):
         self.root.mkdir()
         home = str(self.root.parent)
         env = patch.dict(os.environ, HOME=home, USERPROFILE=home, APPDATA=home, XDG_CONFIG_HOME=home,
+                         GIT_CONFIG_COUNT="0", GIT_CONFIG_NOSYSTEM="1",
                          AGENT_CLEANUP_PROTECT="", AGENT_CLEANUP_VSCODE_USER=str(self.root.parent / "Code/User"))
         env.start()
         self.addCleanup(env.stop)

@@ -914,35 +914,37 @@ def artifact_items(project: Path, is_git: bool, opts, cwds):
 
 def cache_items(only=None):
     out = []
-    for name, locate, fallback, cmd, note in CACHES:
+    for name, locator, fallback, prune, note in CACHES:
         if only and only != name:
             continue
-        if os.name == "nt" and name in {"npm", "pnpm", "yarn"}:
-            executable = shutil.which(name + ".cmd")
+        cmd = []
+        if prune:
+            suffix = ".cmd" if os.name == "nt" and name in {"npm", "pnpm", "yarn"} else ""
+            executable = shutil.which(prune[0] + suffix)
             if not executable:
                 continue
-            locate, cmd = [executable, *locate[1:]], [executable, *cmd[1:]]
-        path = None
-        if locate and shutil.which(locate[0]):
-            p = run(locate, cwd=str(HOME), timeout=30)
-            if p and p.returncode == 0 and p.stdout.strip():
-                path = Path(p.stdout.strip().splitlines()[-1])
-        if path is None and fallback:
+            cmd = [os.path.abspath(executable), *prune[1:]]
+        if locator:
+            p = run([cmd[0], *locator[1:]], cwd=str(HOME), timeout=30)
+            if not p or p.returncode or not p.stdout.strip():
+                continue
+            path = Path(p.stdout.strip().splitlines()[-1])
+        else:
             path = expand(fallback)
-        if path is None or not path.is_absolute() or not path.is_dir():
-            continue
         if name == "npm":
             path = path / "_cacache"
-            if not path.is_dir():
-                continue
-        if cmd and not shutil.which(cmd[0]):
+        if not path.is_absolute() or not path.is_dir():
             continue
         how = " ".join(cmd) if cmd else "delete contents"
         out.append(item("cache", "REMOVE", path,
                         f"{name} cache; `{how}`" + (f" ({note})" if note else ""),
-                        name=name, command=cmd or []))
-    if only in (None, "docker") and shutil.which("docker"):
-        p = run(["docker", "system", "df", "--format", "{{.Type}}\t{{.Reclaimable}}"], timeout=20)
+                        name=name, command=cmd))
+    if only in (None, "docker") and (docker := shutil.which("docker")):
+        docker = os.path.abspath(docker)
+        server = run([docker, "info", "--format", "{{.ID}}"], cwd=str(HOME), timeout=20)
+        if not server or server.returncode or not server.stdout.strip():
+            return out
+        p = run([docker, "system", "df", "--format", "{{.Type}}\t{{.Reclaimable}}"], cwd=str(HOME), timeout=20)
         if p and p.returncode == 0:
             for line in p.stdout.splitlines():
                 kind, _, rec = line.partition("\t")
@@ -950,7 +952,8 @@ def cache_items(only=None):
                     m = re.match(r"([\d.]+)\s*([kKMGT]?B)", rec)
                     size = parse_size(m.group(1) + m.group(2).upper()[0]) if m and m.group(2) != "B" else 0
                     out.append(item("cache", "REMOVE", "", "docker build cache; `docker builder prune -f`",
-                                    size=size, name="docker", command=["docker", "builder", "prune", "-f"]))
+                                    size=size, name="docker", command=[docker, "builder", "prune", "-f"],
+                                    fingerprint=server.stdout.strip()))
     return out
 
 

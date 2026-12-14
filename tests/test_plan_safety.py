@@ -97,6 +97,19 @@ class PlanTests(Fixture):
         self.assertFalse((self.dev / "a/data.zip").exists())
         self.assertTrue((self.dev / "b/data.zip").exists())
 
+    def test_cache_lookup_failure_and_docker_server_switch(self):
+        failed = Namespace(returncode=1, stdout="")
+        report = Namespace(returncode=0, stdout="Build Cache\t1GB")
+        with patch.object(cleanup.shutil, "which", return_value=str(self.tmp / "tool")), \
+                patch.object(cleanup, "run", side_effect=[failed, Namespace(returncode=0, stdout="A"), report,
+                                                         Namespace(returncode=0, stdout="B"), report]), \
+                patch.object(cleanup, "protected_paths", return_value=set()), \
+                patch.object(cleanup, "process_cwds", return_value=[]):
+            self.assertFalse(cleanup.cache_items("npm"))
+            row, = cleanup.cache_items("docker")
+            with self.assertRaises(cleanup.PlanChanged):
+                cleanup.execute_measured(row, Namespace(dry_run=True), Namespace())
+
     def test_cache_command_or_location_must_still_match(self):
         row = cleanup.item("cache", "REMOVE", self.tmp, "test", command=["old"], name="npm")
         other = cleanup.item("cache", "REMOVE", self.home, "test", command=["old"], name="npm")

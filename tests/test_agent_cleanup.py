@@ -26,7 +26,7 @@ class Fixture(unittest.TestCase):
         self.home.mkdir()
         self.env = dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home),
                         APPDATA=str(self.home / "AppData/Roaming"), XDG_STATE_HOME=str(self.tmp / "state"),
-                        AGENT_CLEANUP_NO_GH="1", GIT_CONFIG_NOSYSTEM="1",
+                        AGENT_CLEANUP_NO_GH="1", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_COUNT="0",
                         GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
                         GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
         for key in ("CODEX_HOME", "COPILOT_HOME", "XDG_CONFIG_HOME", "AGENT_CLEANUP_WORKTREE_ROOTS",
@@ -94,7 +94,7 @@ class Fixture(unittest.TestCase):
         """Make a checkout look untouched for 60 days."""
         idx = self.git("rev-parse", "--path-format=absolute", "--git-path", "index", cwd=path).strip()
         for p in [Path(idx), *Path(path).rglob("*"), Path(path)]:
-            if not p.is_symlink() and (p == Path(idx) or ".git" not in p.parts):
+            if not p.is_symlink() and (p == Path(idx) or ".git" not in p.parts or p.name == ".git"):
                 os.utime(p, (OLD, OLD))
 
 
@@ -587,6 +587,8 @@ class ApplyTests(Fixture):
         self.git("push", "-q", "origin", "feat")
         items = self.scan("--remote")
         remote = self.find(items, "remote-branch", "feat")
+        preview = self.cli("apply", "--remote", "--dry-run", str(remote["id"])).stdout
+        self.assertIn("--force-with-lease=refs/heads/feat:" + remote["fingerprint"], preview)
         out = self.cli("apply", str(remote["id"])).stdout
         self.assertIn("needs --remote", out)
         # someone pushes to the branch after the scan: the lease must refuse
