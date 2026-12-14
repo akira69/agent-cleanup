@@ -17,7 +17,7 @@ Free disk space and prune branches with one scan, one confirmation, and one appl
 
 ## Independent and shared clients
 
-The CLI works independently. For installation or updates from a trusted checkout use `python3 scripts/install_shared.py --agent NAME` with `codex`, `copilot`, `both`, `claude` or `agents` (the common ~/.agents directory). With no argument it selects existing Codex and Copilot homes. A fresh dual install maintains separate Windows copies or shares a POSIX link. Preserve customizations. Verify `/cleanup` in a fresh chat.
+The CLI works independently. For installation or updates from a trusted checkout use `python3 scripts/install_shared.py --agent NAME`. Repeat `--agent` for any combination of `codex`, `copilot`, `claude`, `gemini`, `cursor` and `opencode`. Use `--agent all` only when the user wants all six destinations created. With no argument it selects existing client homes. Use `--agent agents` for the shared ~/.agents folder. Preserve customizations. Verify `/cleanup` in a fresh chat.
 
 Codex and Copilot share files. Keep each scan's plan ID with its numbered items. Use Git registration to find worktrees, including sibling `<repo>.worktrees` folders. Never infer ownership from a name. Check both agents for active work. Recent local single-folder VS Code chat activity can be detected, but remote, idle, multi-root and unsaved work can be missed. Use `.keep` or local `AGENT_CLEANUP_PROTECT` paths for uncertain cases. Skip anything of uncertain ownership. Session history is review-only. Use `scan --only agents --all --min-size 0` to inspect sizes. For preview-only requests omit `--fetch`, use a temporary XDG_STATE_HOME and stop after the scan. If session metadata is unreadable, resolve the error before rescanning.
 
@@ -36,7 +36,7 @@ Use this workflow separately from the general cleanup scan. Observe project-spec
 
 Choose what to scan:
 
-- **Specific clients** Use `scan --agent copilot` or `scan --agent codex` when the user asks for just that client. Repeat `--agent` for combinations. Other choices are `claude`, `cursor`, `conductor`, `vibe-kanban`, `gemini` and `opencode`. This limits results to matching client storage and registered worktrees with their artifacts where supported. Use only local `git,artifacts,agents` categories. Omit `--fetch` and `--remote`. Check all clients for protections. Keep unverified worktrees out of client-specific cleanup.
+- **Specific clients** Use `scan --agent claude` for one client, repeat the flag for a subset (`--agent codex --agent copilot`), or use `--agent all` for every known client. In addition to the six installation targets, scans support `conductor` and `vibe-kanban` worktree locations. Limit results to matching storage and registered worktrees with their artifacts where supported. Use only local `git,artifacts,agents` categories. Omit `--fetch` and `--remote`. Check all clients for protections. Keep unverified worktrees out of client-specific cleanup.
 
 - **This repo** (default): run from inside it with no `--root`. The scan covers this repo, the agent worktree folders (Codex, Copilot via registered Git worktrees, Cursor, Conductor, Vibe Kanban), package caches, agent logs and the trash.
 - **Whole machine**: the user says disk full, all projects, or everything. Add `--root <dir>` for each folder that holds their projects. Look for the usual ones (`~/code`, `~/dev`, `~/src`, `~/projects`, `~/repos`, `~/Developer`, `~/Documents/*`). If none of them exist, ask the user.

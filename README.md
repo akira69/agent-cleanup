@@ -75,15 +75,21 @@ No client is required to run `python skills/cleanup/scripts/agent_cleanup.py sca
 |---|---|---|
 | Copilot only | `python scripts/install_shared.py --agent copilot` | `~/.copilot/skills/cleanup` |
 | Codex only | `python scripts/install_shared.py --agent codex` | `~/.codex/skills/cleanup` |
-| Both | `python scripts/install_shared.py --agent both` | Both client folders |
-| Claude Code | `python scripts/install_shared.py --agent claude` | `~/.claude/skills/cleanup` |
+| [Claude Code](https://code.claude.com/docs/en/skills) | `python scripts/install_shared.py --agent claude` | `~/.claude/skills/cleanup` |
+| [Cursor](https://cursor.com/docs/context/skills) | `python scripts/install_shared.py --agent cursor` | `~/.cursor/skills/cleanup` |
+| [Gemini CLI](https://geminicli.com/docs/cli/tutorials/skills-getting-started/) | `python scripts/install_shared.py --agent gemini` | `~/.gemini/skills/cleanup` |
+| [OpenCode](https://opencode.ai/docs/skills/) | `python scripts/install_shared.py --agent opencode` | `~/.config/opencode/skills/cleanup` |
+| Selected clients | `python scripts/install_shared.py --agent claude --agent codex` | Only the named destinations |
+| All six clients | `python scripts/install_shared.py --agent all` | All six destinations, including missing ones |
 | Other compatible clients | `python scripts/install_shared.py --agent agents` | `~/.agents/skills/cleanup` |
 
-With no argument, the installer uses existing Codex and Copilot home directories. If neither exists, choose a destination explicitly. It honors `CODEX_HOME` and `COPILOT_HOME`. Directory presence is only a hint. Choose explicitly if you have leftovers from an old installation. If you already use `~/.agents/skills/cleanup`, use `--agent agents` to maintain that copy.
+With no argument, the installer uses existing client homes among the six listed above. If none exists, choose a destination explicitly. It honors `CODEX_HOME`, `COPILOT_HOME`, [`CLAUDE_CONFIG_DIR`](https://code.claude.com/docs/en/env-vars) and `XDG_CONFIG_HOME` for OpenCode. Use absolute paths. Directory presence is only a hint. Select specific clients if old installations left folders behind.
+
+Repeat `--agent` for any subset. The installer also accepts `--agent both` for Codex and Copilot. Some clients discover skills from other clients' folders too. This setting limits where the installer writes. If you already use `~/.agents/skills/cleanup`, use `--agent agents` to maintain that shared copy. The shared folder is separate from the six client destinations.
 
 Run the same command after pulling updates. The installer checks local edits against `.cleanup-install.json` beside the skill. Identical files can be adopted. Extra files stay in place. Back up and reconcile customized files before retrying.
 
-For both clients on Windows, the installer maintains two copies without requiring symlink permission. On macOS, Linux and WSL a fresh dual installation links Copilot to Codex. Previously managed independent copies stay separate. Updating the target of a shared link affects both clients. Use `python3 scripts/install_shared.py --unlink` to remove only the Copilot link. Open a fresh chat and check for `/cleanup`.
+When Codex and Copilot are selected together, Windows gets two copies without requiring symlink permission. On macOS, Linux and WSL a fresh dual installation links Copilot to Codex. Previously managed independent copies stay separate. Updating the target of a shared link affects both clients. Use `python3 scripts/install_shared.py --unlink` to remove only the Copilot link. Open a fresh chat and check for `/cleanup`.
 
 ### Native Windows (experimental)
 
@@ -96,14 +102,15 @@ For `archive`, use a dedicated private folder on an existing mapped SMB drive or
 Installation controls which clients can find the skill. **Scan scope is separate.** Without `--agent`, the CLI scans the usual categories and skips missing client folders. Repeat `--agent` to combine clients.
 
 ```sh
-python3 skills/cleanup/scripts/agent_cleanup.py scan --agent copilot --all --min-size 0
+python3 skills/cleanup/scripts/agent_cleanup.py scan --agent claude --all --min-size 0
 python3 skills/cleanup/scripts/agent_cleanup.py scan --agent codex --only git --all
-python3 skills/cleanup/scripts/agent_cleanup.py scan --agent codex --agent copilot --only agents --min-size 0 --all
+python3 skills/cleanup/scripts/agent_cleanup.py scan --agent claude --agent copilot --only agents --min-size 0 --all
+python3 skills/cleanup/scripts/agent_cleanup.py scan --agent all --all
 ```
 
 Client scans include local Git worktrees, their artifacts and client storage where supported. Codex, Cursor, Conductor and Vibe Kanban use their configured worktree locations. Claude Code uses the repository's `.claude/worktrees` folder. Copilot worktrees require verified VS Code session metadata. Generic VS Code chat storage is included for review only. Gemini and OpenCode cover storage. Worktree location defines scope and does not prove who created a checkout.
 
-Client scans exclude standalone branches, unknown worktrees, general archives, caches and trash. Omit `--fetch` and `--remote`. Manual pins and other clients' active sessions remain protected. For unverified Copilot CLI worktrees use an unfiltered `scan --repo PATH --only git --all` and review ownership manually.
+`--agent all` selects all eight known scan sources, including the Conductor and Vibe Kanban worktree locations. The separate `--all` flag shows protected and skipped entries. Client scans exclude standalone branches, unknown worktrees, general archives, caches and trash. Omit `--fetch` and `--remote`. Manual pins and other clients' active sessions remain protected. For unverified Copilot CLI worktrees use an unfiltered `scan --repo PATH --only git --all` and review ownership manually.
 
 ### Worktrees and session history
 
@@ -162,7 +169,7 @@ python3 "$S" apply --plan "$PLAN" --remote 14
 | `--remote` | off | Also offer deleting merged branches on `origin` |
 | `--base` | per repo | Base branch (default: `origin/HEAD`, then `main`/`master`) |
 | `--agent-root DIR` | | Another folder where an agent keeps worktrees (also `AGENT_CLEANUP_WORKTREE_ROOTS`) |
-| `--agent NAME` | all | Repeat for codex, copilot, claude, cursor, conductor, vibe-kanban, gemini or opencode |
+| `--agent NAME` | unrestricted | Repeat for codex, copilot, claude, cursor, conductor, vibe-kanban, gemini or opencode. Use `all` for all eight. |
 | `--json` | | Print the plan as JSON |
 
 ## Archive generated agent runs

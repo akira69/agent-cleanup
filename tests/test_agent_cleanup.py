@@ -29,7 +29,7 @@ class Fixture(unittest.TestCase):
                         AGENT_CLEANUP_NO_GH="1", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_COUNT="0",
                         GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
                         GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
-        for key in ("CODEX_HOME", "COPILOT_HOME", "XDG_CONFIG_HOME", "AGENT_CLEANUP_WORKTREE_ROOTS",
+        for key in ("CODEX_HOME", "COPILOT_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "AGENT_CLEANUP_WORKTREE_ROOTS",
                     "AGENT_CLEANUP_VSCODE_USER", "AGENT_CLEANUP_PROTECT"):
             self.env.pop(key, None)
         self.dev = self.tmp / "dev"
@@ -165,8 +165,25 @@ class ScanTests(Fixture):
             self.assertEqual([(i["path"], i["class"]) for i in rows], [(str(self.home / folder), "SKIP")])
         rows = self.scan("--only", "agents")
         self.assertEqual(len(rows), len(stores))
+        rows = self.scan("--only", "agents", "--agent", "all")
+        self.assertEqual({i["path"] for i in rows}, {str(self.home / folder) for folder in stores.values()})
+        rows = self.scan("--only", "agents", "--agent", "claude", "--agent", "gemini")
+        self.assertEqual({i["path"] for i in rows}, {str(self.home / stores[a]) for a in ("claude", "gemini")})
         for flags in (("--only", "caches"), ("--remote",), ("--agent", "typo")):
             self.assertEqual(self.cli("scan", "--agent", "codex", *flags, check=False).returncode, 2)
+
+    def test_claude_storage_and_registered_worktrees(self):
+        profile = self.home / "claude-profile"
+        self.env["CLAUDE_CONFIG_DIR"] = str(profile)
+        (profile / "projects").mkdir(parents=True)
+        wt = self.repo / ".claude/worktrees/task"
+        wt.parent.mkdir(parents=True)
+        self.git("worktree", "add", "-q", "-b", "claude-task", str(wt))
+        self.worktree("claude-looking", "claude-looking")
+        rows = self.scan("--only", "git,agents", "--agent", "claude")
+        self.assertEqual({i["path"] for i in rows}, {str(wt), str(profile / "projects")})
+        self.assertFalse((self.home / ".codex").exists())
+        self.assertFalse((self.home / ".copilot").exists())
 
     def test_client_selection_limits_log_actions(self):
         logs = [self.home / name for name in (".codex/log/old", ".claude/debug/old")]

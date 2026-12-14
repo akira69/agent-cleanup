@@ -72,6 +72,7 @@ AGENT_LABELS = {
     "codex": {"Codex"}, "claude": {"Claude Code"}, "gemini": {"Gemini CLI"}, "opencode": {"OpenCode"},
     "copilot": {"Copilot CLI", "VS Code", "VS Code Copilot", "VS Code agent sessions"},
 }
+CLIENTS = sorted(AGENT_LABELS.keys() | AGENT_WORKTREE_ROOTS.keys())
 IN_REPO_WORKTREE_DIRS = (".claude/worktrees", ".worktrees")
 
 # Agent logs, pruned by age. Each entry: agent, directory, what it holds, the
@@ -80,10 +81,10 @@ IN_REPO_WORKTREE_DIRS = (".claude/worktrees", ".worktrees")
 # directory; "!" entries are excluded), "dirs" deletes whole subdirectories whose
 # newest file is older than --keep-days.
 AGENT_DATA = [
-    ("Claude Code", "~/.claude/file-history", "file checkpoints", "cleanupPeriodDays", ["*"]),
-    ("Claude Code", "~/.claude/debug", "debug logs", "cleanupPeriodDays", ["*"]),
-    ("Claude Code", "~/.claude/shell-snapshots", "shell snapshots", "cleanupPeriodDays", ["*"]),
-    ("Claude Code", "~/.claude/paste-cache", "pasted content", "cleanupPeriodDays", ["*"]),
+    ("Claude Code", "$CLAUDE_CONFIG_DIR/file-history", "file checkpoints", "cleanupPeriodDays", ["*"]),
+    ("Claude Code", "$CLAUDE_CONFIG_DIR/debug", "debug logs", "cleanupPeriodDays", ["*"]),
+    ("Claude Code", "$CLAUDE_CONFIG_DIR/shell-snapshots", "shell snapshots", "cleanupPeriodDays", ["*"]),
+    ("Claude Code", "$CLAUDE_CONFIG_DIR/paste-cache", "pasted content", "cleanupPeriodDays", ["*"]),
     ("Codex", "$CODEX_HOME/log", "logs", "none built in", ["*"]),
     ("OpenCode", "~/.local/share/opencode/snapshot", "undo snapshots per project",
      'none built in; "snapshot": false disables them', "dirs"),
@@ -139,7 +140,8 @@ CACHES = [
 
 def expand(p: str) -> Path:
     codex_home = os.environ.get("CODEX_HOME") or str(HOME / ".codex")
-    return Path(os.path.expanduser(p.replace("$CODEX_HOME", codex_home)))
+    claude_home = os.environ.get("CLAUDE_CONFIG_DIR") or str(HOME / ".claude")
+    return Path(p.replace("$CODEX_HOME", codex_home).replace("$CLAUDE_CONFIG_DIR", claude_home)).expanduser()
 
 
 def run(args, cwd=None, timeout=120):
@@ -1004,7 +1006,7 @@ def session_storage():
     """Yield (label, path, workspace metadata) without opening transcripts."""
     for label, path in (
         ("Codex", "$CODEX_HOME/sessions"), ("Codex", "$CODEX_HOME/archived_sessions"),
-        ("Claude Code", "~/.claude/projects"), ("Gemini CLI", "~/.gemini/tmp"),
+        ("Claude Code", "$CLAUDE_CONFIG_DIR/projects"), ("Gemini CLI", "~/.gemini/tmp"),
     ):
         yield label, expand(path), None
     copilot = Path(os.getenv("COPILOT_HOME") or HOME / ".copilot").expanduser()
@@ -1798,7 +1800,7 @@ def main(argv=None):
     s.add_argument("--root", action="append", default=[],
                    help="folder of projects to sweep for repos, artifacts, archives and backups (repeatable)")
     s.add_argument("--agent-root", action="append", default=[], help="extra agent worktree folder")
-    s.add_argument("--agent", action="append", choices=sorted(AGENT_LABELS.keys() | AGENT_WORKTREE_ROOTS.keys()),
+    s.add_argument("--agent", action="append", choices=[*CLIENTS, "all"],
                    help="limit results to client storage and registered worktrees (repeatable)")
     s.add_argument("--only", type=lambda v: v.split(","), help=f"comma list from {','.join(CATEGORIES)}")
     s.add_argument("--base", help="base branch for every repo (default: origin/HEAD per repo)")
@@ -1836,6 +1838,8 @@ def main(argv=None):
     if opts.cmd == "archive":
         return run_archive.command(opts, protected_paths)
     if opts.cmd == "scan" and opts.agent:
+        if "all" in opts.agent:
+            opts.agent = CLIENTS
         allowed = ["agents", "git", "artifacts"]
         if opts.remote or opts.fetch or (opts.only and set(opts.only) - set(allowed)):
             ap.error("--agent supports local git,artifacts,agents only. Omit --remote and --fetch.")
