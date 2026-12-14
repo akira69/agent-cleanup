@@ -19,6 +19,15 @@ class PlanTests(Fixture):
         os.utime(path, (OLD, OLD))
         return path
 
+    def test_epoch_archive_and_expired_plan(self):
+        target = self.old_file(self.dev / "old.zip")
+        os.utime(target, (0, 0))
+        row = self.find(self.scan("--only", "archives"), "archive", str(target))
+        with patch.object(cleanup, "STATE_DIR", self.tmp / "state/agent-cleanup"), \
+                patch.object(cleanup.time, "time", return_value=cleanup.NOW + 25 * 3600):
+            self.assertEqual(cleanup.main(["apply", "--plan", self.plan_id, str(row["id"])]), 2)
+        self.assertTrue(target.exists())
+
     def test_concurrent_scans_cannot_retarget_ids(self):
         files = [self.old_file(self.dev / name / "one.zip") for name in ("first", "second")]
 

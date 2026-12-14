@@ -213,7 +213,7 @@ def short(p) -> str:
 
 
 def day(ts: float) -> str:
-    return dt.datetime.fromtimestamp(ts).astimezone().strftime("%Y-%m-%d")
+    return dt.datetime.fromtimestamp(ts, dt.timezone.utc).astimezone().date().isoformat()
 
 
 def raise_walk_error(error):
